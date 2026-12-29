@@ -16,6 +16,8 @@ import threading
 import time
 from uuid import UUID
 
+from code_order import CodeError, CodeJob
+
 
 class Stop(Exception):
     pass
@@ -109,7 +111,7 @@ def enqueue(cli, target, message):
 
 
 def receive(send, get, target, dispatch, expected):
-    send("initialize", {"clientInfo": {"name": "courier", "version": "0.3.0-dev"}}, 1)
+    send("initialize", {"clientInfo": {"name": "courier", "version": "0.3.0"}}, 1)
     turn = None
     answers = []
     stage = 1
@@ -303,7 +305,7 @@ class Order:
 
     def __init__(self, order_id, fmt, required):
         self.id = str(UUID(str(order_id)))
-        require(fmt in {"md", "txt", "json"}, "Unsupported format")
+        require(fmt in {"md", "txt", "json", "code"}, "Unsupported format")
         self.fmt = fmt
         self.required = list(required)
         require(len(required) <= 10 and all(0 < len(s.strip()) <= 80 for s in required),
@@ -382,7 +384,7 @@ class Order:
         return digest
 
 
-def exchange(source, target, origin, kind, body, reply_to=None, direct=False, order=None):
+def exchange(source, target, origin, kind, body, reply_to=None, direct=False, order=None, job=None):
     require(order is None or kind == "work-order", "Only work orders may execute")
     require(body.strip() and len(body) <= 4000 and "\x00" not in body, "Use 1-4000 text characters")
     claude, codex = binary("claude"), binary("codex")
@@ -418,6 +420,10 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
         token = "SEND " + mid
         deliver(origin, rules + "Register this outbound item for the other session. "
                 f"Reply exactly {token}\n{data}", lambda a: a == token)
+    if job:
+        job.execute(order, body, mid, receiver, origin, deliver, rules)
+        log("reviewed", id=mid, commit=order.record["commit"])
+        return
     prefix = "REPLY " + mid + " "
     instruction = ("Review this work order. State whether you accept, decline or need clarification, "
                    "and address its requested planning deliverable. Do not execute the work."
@@ -472,6 +478,10 @@ def probe(source, target, allow_idle):
     log("confirmed", receipt=receipt)
 
 
+def valid_route_name(name):
+    return bool(re.fullmatch("[a-zA-Z0-9_-]{1,48}", name))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--claude", type=UUID)
@@ -491,10 +501,20 @@ def main():
     parser.add_argument("--unloaded", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--allow-idle", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--execute", type=UUID, help="Execute one work order with this stable UUID")
-    parser.add_argument("--format", choices=["md", "txt", "json"], help="Result format")
+    parser.add_argument("--format", choices=["md", "txt", "json", "code"], help="Result format")
     parser.add_argument("--require", action="append", default=[], help="Required text or JSON key")
     parser.add_argument("--order-status", type=UUID, help="Check an existing order locally")
+    parser.add_argument("--repo", type=Path, help="Trusted Git repository for a code order")
+    parser.add_argument("--target", help="Python module:function")
+    parser.add_argument("--cases", type=Path, help="Caller-owned JSON acceptance cases")
     args = parser.parse_args()
+    job = None
+    if args.format == "code":
+        if not (args.repo and args.target and args.cases and args.execute) or args.direct or args.require:
+            parser.error("Code orders need --repo, --target, --cases, --execute and both agents")
+        job = CodeJob(args.repo, args.target, args.cases)
+    elif args.repo or args.target or args.cases:
+        parser.error("Code options require --format code")
     if args.order_status:
         if any((args.execute, args.status, args.origin, args.message is not None, args.file,
                 args.stdin, args.format, args.require)):
@@ -520,7 +540,7 @@ def main():
         parser.error("Specify --from claude or --from codex")
     directory = Path.home() / ".courier"
     if args.route:
-        if args.claude or args.codex or not re.fullmatch("[a-zA-Z0-9_-]{1,48}", args.route):
+        if args.claude or args.codex or not valid_route_name(args.route):
             parser.error("Use a route name alone or both session IDs")
         config = json.loads((directory / "routes" / (args.route + ".json")).read_text(encoding="utf-8-sig"))
         args.claude, args.codex = UUID(config["claude"]), UUID(config["codex"])
@@ -552,16 +572,22 @@ def main():
     try:
         if args.origin:
             exchange(str(args.claude), str(args.codex), args.origin, args.kind, body,
-                     args.reply_to, args.direct, order)
+                     args.reply_to, args.direct, order, job)
         else:
             probe(str(args.claude), str(args.codex), True)
     except BaseException as error:
+        if job and order.record.get("state") in {"baseline", "implementing", "testing", "reviewing", "rejected"}:
+            if order.record["state"] != "rejected":
+                order.update("failed", phase=order.record["state"],
+                             reason=str(error) if isinstance(error, (Stop, CodeError)) else type(error).__name__)
+            if not isinstance(error, (Stop, subprocess.TimeoutExpired, KeyboardInterrupt)):
+                delivery_started = False
         if not delivery_started:
             for lock in held:
                 lock.unlink()
         if order and order.record.get("state") in {"reserved", "dispatching"}:
             order.update("unconfirmed" if delivery_started else "not_sent",
-                         reason=str(error) if isinstance(error, Stop) else type(error).__name__)
+                         reason=str(error) if isinstance(error, (CodeError, Stop)) else type(error).__name__)
         if delivery_started:
             log("check_before_retry", reason="Delivery may have started. Locks retained")
         raise
@@ -573,5 +599,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        log("stopped", reason=str(error) if isinstance(error, Stop) else type(error).__name__)
+        log("stopped", reason=str(error) if isinstance(error, (CodeError, Stop)) else type(error).__name__)
         sys.exit(1)
