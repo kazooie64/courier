@@ -1,0 +1,164 @@
+[
+  {
+    "args": [
+      "team"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "team_1"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "-"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      ""
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "CON"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "con"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "PrN"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "AUX"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "nul"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "COM1"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "lPt9"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "COM0"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "COM10"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "CONSOLE"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "NUL-a"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "x/y"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "a.b"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "é"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "a b"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "__"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "COM9"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "LPT1"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "a\n"
+    ],
+    "expected": false
+  },
+  {
+    "args": [
+      "123"
+    ],
+    "expected": true
+  },
+  {
+    "args": [
+      "LPT0"
+    ],
+    "expected": true
+  }
+]

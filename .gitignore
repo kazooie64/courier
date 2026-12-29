@@ -7,3 +7,6 @@
 !/.github/
 !/.github/workflows/
 !/.github/workflows/tests.yml
+!/code_order.py
+!/test_code_order.py
+!/route_cases.json

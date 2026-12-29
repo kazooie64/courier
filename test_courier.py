@@ -227,6 +227,71 @@ class Tests(unittest.TestCase):
         for body in ["", "    ", "x"*4001, "a\x00b"]:
             self.assertRaises(c.Stop, c.exchange, self.source, self.target, "claude", "message", body)
 
+    def test_order_lifecycle(self):
+        order = c.Order(uuid4(), "json", ["checks"])
+        order.reserve("abc", "claude", "check")
+        digest = order.save('{"checks":["ok"]}')
+        self.assertEqual(digest, c.hashlib.sha256(order.output.read_bytes()).hexdigest())
+        order.update("confirmed")
+        order.inspect()
+        duplicate = c.Order(order.id, "json", ["checks"])
+        self.assertRaises(c.Stop, duplicate.reserve, "def", "codex", "another")
+        self.assertEqual(json.loads((order.path / "status.json").read_text())["state"], "confirmed")
+        order.output.write_bytes(b"modified")
+        self.assertRaises(c.Stop, order.inspect)
+
+    def test_order_validation(self):
+        order = c.Order(uuid4(), "json", ["checks"])
+        order.reserve("test", "codex", "check")
+        for body in ("", "no", "[]", '{"x":1}', '{"checks":[]}', '{"checks":NaN}',
+                     '{"checks":1,"checks":2}', '{"checks":"   "}'):
+            self.assertRaises(c.Stop, order.save, body)
+            self.assertFalse(order.output.exists())
+
+    def test_order_no_replace(self):
+        order = c.Order(uuid4(), "md", ["# Review"])
+        order.reserve("test", "codex", "check")
+        self.assertRaises(c.Stop, order.save, "missing heading")
+        order.output.write_text("original")
+        self.assertRaises(FileExistsError, order.save, "# Review")
+        self.assertEqual(order.output.read_text(), "original")
+
+    def test_order_cannot_execute_message(self):
+        order = c.Order(uuid4(), "txt", [])
+        self.assertRaises(c.Stop, c.exchange, self.source, self.target,
+                          "codex", "message", "hi", order=order)
+        self.assertFalse(order.path.exists())
+        self.assertRaises(c.Stop, c.Order, uuid4(), "ps1", [])
+
+    def test_lost_receipt_keeps_artifact(self):
+        order = c.Order(uuid4(), "txt", ["ready"])
+        with (patch.object(c, "binary"), patch.object(c, "check_auth"), patch.object(c, "check_queue"),
+              patch.object(c, "codex_state"), patch.object(c, "claude_state", return_value="idle"),
+              patch.object(c.secrets, "token_hex", return_value="abc"),
+              patch.object(c, "codex_turn", side_effect=["SEND abc", c.Stop("timeout")]),
+              patch.object(c, "ask", return_value="REPLY abc ready")):
+            self.assertRaises(c.Stop, c.exchange, self.source, self.target,
+                              "codex", "work-order", "review", order=order)
+        self.assertEqual(order.record["state"], "saved")
+        self.assertEqual(order.output.read_bytes(), b"ready\n")
+        order.inspect()
+
+    def test_execution_cli(self):
+        uid = str(uuid4())
+        args = ["courier.py", "--claude", self.source, "--codex", self.target, "--from", "codex",
+                "--direct", "--kind", "work-order", "--execute", uid, "--format", "txt",
+                "--message", "provide summary", "--require", "ready"]
+        with (patch.object(c.sys, "argv", args), patch.object(c, "binary"),
+              patch.object(c, "check_auth"), patch.object(c, "claude_state", return_value="idle"),
+              patch.object(c.secrets, "token_hex", return_value="abc"),
+              patch.object(c, "ask", return_value="REPLY abc ready") as ask):
+            c.main()
+            self.assertRaises(c.Stop, c.main)
+            ask.assert_called_once()
+        with patch.object(c.sys, "argv", ["courier.py", "--order-status", uid]):
+            c.main()
+        self.assertFalse(list((self.home / ".courier").glob("*.lock")))
+
 
 if __name__ == "__main__":
     unittest.main()
