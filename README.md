@@ -1,43 +1,59 @@
-# Courier
+# Courier v0.2.0
 
-Run one synthetic Claude Code → unloaded Codex → Claude Code round trip on Windows. Both endpoints are existing local conversations. No UI automation, permanent daemon, or third-party Python packages.
+Send a message or a work order between two existing Claude Code and Codex sessions on Windows. Courier chooses the delivery path, waits for one linked reply and returns it to the sender. No chat window, permanent daemon or Python dependencies are needed.
 
-**Experimental v0.1.0.** This is a connectivity check. It only exchanges a generated marker, an acknowledgment and a receipt. It does not relay arbitrary tasks, synchronize open windows or transfer files.
+## Quick start
 
-## Before running
+Use Python 3.14, Claude Code 2.1.354 and Codex CLI 0.179.0 on Windows with default local profiles. Use trusted native executables on PATH or the default Windows npm installation for Codex. Sign in to Claude Pro or Max and ChatGPT. Disable paid fallback and extra usage in your accounts. Runs consume subscription quota. Courier omits API keys from the child environment and checks login methods. It cannot verify billing settings.
 
-- Tested with Windows, Python 3.14.5, Claude Code 2.1.354 and Codex CLI 0.179.0. Use native executables on PATH or the standard Windows npm installation of Codex.
-- Use trusted local installations, profiles and projects. Sign in using Claude Pro or Max and ChatGPT. Disable extra usage and paid fallback in both accounts first. A run consumes subscription quota. Login checks cannot verify billing settings. The child environment omits API keys.
-- Use the default profiles. Run from the Claude session's original directory. Use only sessions you control and have permission to message. The ping and replies remain in both providers' histories.
-- Independently confirm the Codex thread is unloaded (for example, desktop thread metadata showing `notLoaded`) and reserved for this test. An idle or hidden window is insufficient. The temporary worker cannot establish desktop state. Keep other senders and clients away during the run.
-- Prefer an inactive Claude session. For a listed idle interactive session in the same directory, `--allow-idle` permits a headless resume. Leave the interactive client untouched. Its view can lag behind persisted history. Busy sessions are rejected.
-
-## Run in PowerShell
+In PowerShell, save a private route outside this checkout. Replace the placeholder values with existing session UUIDs and Claude's original project directory. Choose an unused route name.
 
 ```powershell
-$script = (Resolve-Path .\courier.py).Path
-Set-Location "C:\path\to\claude-project"
-python -B $script --claude "<Claude UUID>" --codex "<Codex UUID>" --unloaded
+$routes = Join-Path $HOME '.courier/routes'
+New-Item -ItemType Directory -Force -Path $routes | Out-Null
+@{
+  claude = '<Claude session UUID>'
+  codex = '<Codex thread UUID>'
+  project = 'C:/path/to/claude-project'
+} | ConvertTo-Json | Out-File (Join-Path $routes 'team.json') -Encoding utf8 -NoClobber
+python courier.py --route team --status
 ```
 
-Replace both placeholders. Add `--allow-idle` only under the conditions above. The unloaded flag is an operator assertion. A successful run exits 0 and ends with a JSON line containing `confirmed`. Treat logs as private.
+You can also replace `--route team` with `--claude <UUID> --codex <UUID>` when running from Claude's original working directory.
 
-## Delivery contract
+## Send and reply
 
-1. Acquire an exclusive local target lock. Check login methods and the pending queue. Claude chooses a suffix for a fresh challenge in one restricted tool-free turn.
-2. Start a temporary Codex app-server over stdio. Check the worker is empty and recheck the target queue. Enqueue exactly once and call `thread/resume` with read-only sandboxing and approvals disabled. This replaces best-effort CLI wake-up on machines without a daemon.
-3. Require one exact assistant ACK on a completed turn in the requested thread. Shut down the worker. Pass the ACK back to the same Claude session and require an exact linked receipt.
+```powershell
+python courier.py --route team --from claude --message "What should we check before merging?"
+python courier.py --route team --from codex --kind work-order --file .\review.md
+python courier.py --route team --from claude --reply-to <24-hex-id> --message "Which check should run first?"
+```
 
-The queue check reads only a count from the default Codex queue database in read-only mode. It depends on a private schema and stops on incompatibility. No provider database writes are made by this script. CLI output formats and the experimental app-server protocol can change. A read-only sandbox still permits reads. The Codex prompt requests no tools but cannot guarantee tool isolation. Use trusted, nonsensitive sessions.
+Replace the ID placeholder with a previous Courier ID. The link is a reference supplied by the caller. Each send receives a fresh ID. Choose one input from `--message`, `--stdin`, or `--file` (UTF-8). Input is limited to 4,000 characters. A file sends its text only. Include the objective, constraints, expected deliverable and acceptance criteria in work orders.
 
-## Recovery
+- **Terminal mode** registers the outbound body with the sender, requests a substantive answer from the receiver, and records that reply in the sender's history. The sender confirms receipt. A recipient may decline work. Delivery confirmation does not mean that a task was completed.
+- **Agent mode** adds `--direct` when an agent invokes Courier from a running turn. The agent supplies the outgoing body and gets the answer on standard output. Courier skips both sender turns to avoid waiting on the caller's own queue. The calling agent is responsible for recording the reply. Only the receiving endpoint is contacted.
+- **Status** uses `--status` without sending. The locked field describes Courier's pair locks. It does not describe provider queue contents.
+- **Probe** runs the original synthetic round trip when given only a pair of IDs or a route. No manual unloaded flag is needed. Legacy flags are accepted but ignored.
 
-On failure, check both histories and the pending queue before doing anything else. A timeout can leave a queued message or a completed turn. The lock at `~/.courier/<Codex UUID>.lock` remains after failure. Remove only that lock after verifying that no run or pending delivery remains. There is no automatic retry. A lock covers this tool on one local profile. It cannot prevent another application racing the queue checks.
+Standard output contains JSON lines. Look for the reply event with body and reply_to, followed by confirmed with the matching id. A stopped event or nonzero exit means the exchange was not confirmed. Do not automatically retry.
+
+## Routing and limits
+
+Courier reads the local Codex session index, queue count, writer lock and new transcript entries. With an existing writer it queues once and waits for the original session. Without a writer it queues once and resumes via a temporary read-only stdio app-server. It matches the exact queued prompt and completed turn ID. It never switches paths and requeues after dispatch. Loaded includes busy sessions, so delivery may wait behind another turn. The history wait is bounded to 120 seconds.
+
+Claude agents are checked before each resume. Courier can resume an unlisted session or an idle interactive session in the same project. Busy, ambiguous and wrong-project sessions are rejected. A headless resume can update persisted history while an interactive view remains stale. Avoid concurrent interaction. An idle interactive client may hold older context.
+
+The Windows writer-lock convention, paginated JSONL history and SQLite schemas are version-specific implementation details. Missing or incompatible layouts can stop delivery. A permission error on a writer lock is treated as loaded to avoid competing writers. The check is a snapshot. A session can change state during delivery.
+
+## Trust and recovery
+
+Use only trusted pairs you control. This tool is intended for text, analysis and planning. Claude runs with tools disabled. A temporary Codex worker uses a read-only sandbox. An already loaded Codex session retains its existing permissions. The no-tools instruction is not a security boundary. Never send secrets, credentials or untrusted work orders. Text may appear in local process arguments, output logs and both histories.
+
+Courier creates exclusive `~/.courier/<UUID>.lock` files for the pair. A failure before dispatch releases them. An uncertain delivery leaves them in place. Check the original ID in both histories and inspect pending work before removing only the affected locks. Never remove locks while a courier is running. There is no automatic retry, cross-machine deduplication or exactly-once guarantee.
 
 ## Verification
 
-Run `python -B -m unittest -v` in the repository. CI uses offline fixtures only. For a live acceptance check, record unloaded status independently, then confirm one queue-triggered turn and matching PING, ACK and RECEIVED markers across the two original histories. Never publish raw logs.
+Run `python -B -m unittest -v` for offline tests. The Windows live checks covered an unloaded Codex receiver, an already loaded headless Codex session, idle interactive Claude, linked follow-up delivery and direct agent mode. Live checks used genuine sessions and were independent of the offline test suite. No session identifiers or private profiles are distributed.
 
-The initial Windows live test completed in 20.75 seconds after login preflight. The queue check was run externally for that test and then integrated and checked separately. No manual opening of either conversation was required.
-
-MIT licensed. Independent project with no affiliation to either provider.
+MIT licensed. Independent project with no provider affiliation.

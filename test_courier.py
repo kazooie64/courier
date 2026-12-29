@@ -102,7 +102,11 @@ class Tests(unittest.TestCase):
 
     def test_failed_run_blocks_retry(self):
         args = ["courier.py", "--claude", self.source, "--codex", self.target, "--unloaded"]
-        with patch.object(c.sys, "argv", args), patch.object(c, "probe", side_effect=c.Stop()) as probe:
+        def uncertain(*_):
+            c.delivery_started = True
+            raise c.Stop()
+
+        with patch.object(c.sys, "argv", args), patch.object(c, "probe", side_effect=uncertain) as probe:
             self.assertRaises(c.Stop, c.main)
             self.assertRaises(c.Stop, c.main)
             probe.assert_called_once()
@@ -112,10 +116,116 @@ class Tests(unittest.TestCase):
         with (patch.object(c, "binary", side_effect=str), patch.object(c, "check_auth"),
               patch.object(c, "check_queue"), patch.object(c.secrets, "token_hex", return_value=marker[:12]),
               patch.object(c, "ask", side_effect=["PING " + marker, "RECEIVED " + marker]) as ask,
-              patch.object(c, "wake", return_value="ACK " + marker)):
+              patch.object(c, "codex_turn", return_value="ACK " + marker)):
             c.probe(self.source, self.target, False)
             self.assertEqual([call.args[1] for call in ask.call_args_list], [self.source] * 2)
             self.assertIn("ACK " + marker, ask.call_args.args[2])
+
+    def test_cold_and_loaded(self):
+        path = self.home / "history"
+        path.touch()
+        for state in ("loaded", "unloaded"):
+            with (patch.object(c, "codex_state", return_value=(state, path)),
+                  patch.object(c, "enqueue") as enqueue,
+                  patch.object(c, "wait_history", return_value="sent"),
+                  patch.object(c, "wake", side_effect=lambda cli, t, send, check: send() or "sent") as wake):
+                enqueue.return_value = None
+                self.assertEqual(c.codex_turn("cli", self.target, "hello", lambda a: a == "sent"), "sent")
+                enqueue.assert_called_once()
+                self.assertEqual(wake.call_count, int(state == "unloaded"))
+
+    def test_state_changed(self):
+        path = self.home / "history"
+        path.touch()
+        with (patch.object(c, "codex_state", side_effect=[("loaded", path), ("unloaded", path)]),
+              patch.object(c, "enqueue") as send):
+            self.assertRaises(c.Stop, c.codex_turn, "cli", self.target, "hello", bool)
+            send.assert_not_called()
+
+    def test_lock_file(self):
+        path = self.home / "test.lock"
+        self.assertEqual(c.writer_state(path), "unloaded")
+        path.touch()
+        self.assertRaises(c.Stop, c.writer_state, path)
+        with patch.object(Path, "open", side_effect=PermissionError):
+            self.assertEqual(c.writer_state(path), "loaded")
+
+    def test_history_correlation(self):
+        path = self.home / "history"
+        for trigger, body, turn, ok in [("queue", "question", "a", True), ("user", "question", "a", False),
+                                        ("queue", "stale", "a", False), ("queue", "question", "b", False)]:
+            events = [
+                dict(type="event_msg", payload=dict(type="task_started", turn_id="a",
+                     turn_attribution=dict(turn_trigger=trigger))),
+                dict(type="response_item", payload=dict(type="message", role="user",
+                     content=[dict(type="input_text", text=body)])),
+                dict(type="event_msg", payload=dict(type="task_complete", turn_id=turn,
+                     last_agent_message="answer"))]
+            path.write_text("".join(json.dumps(x) + "\n" for x in events))
+            if ok:
+                self.assertEqual(c.wait_history(path, 0, "question", 1), "answer")
+            else:
+                self.assertRaises(c.Stop, c.wait_history, path, 0, "question", 0.1)
+
+    def test_both_directions(self):
+        mid = "f" * 24
+        for sender in ("claude", "codex"):
+            other = "codex" if sender == "claude" else "claude"
+            for direct in (True, False):
+                with self.subTest(sender=sender, direct=direct), contextlib.ExitStack() as stack:
+                    for name in ("check_auth", "check_queue", "codex_state", "binary"):
+                        stack.enter_context(patch.object(c, name))
+                    stack.enter_context(patch.object(c, "claude_state", return_value="idle"))
+                    stack.enter_context(patch.object(c.secrets, "token_hex", return_value=mid))
+                    calls = []
+                    replies = iter((["SEND " + mid] if not direct else []) +
+                                   ["REPLY " + mid + " outlined"] + (["RECEIVED " + mid] if not direct else []))
+
+                    def respond(_cli, session, prompt, check):
+                        calls.append(("claude" if session == self.source else "codex", prompt))
+                        reply = next(replies)
+                        if callable(check):
+                            self.assertTrue(check(reply))
+                            self.assertFalse(check("REPLY bad stale"))
+                        return reply
+
+                    for name in ("ask", "codex_turn"):
+                        stack.enter_context(patch.object(c, name, side_effect=respond))
+                    text = 'Review the "plan"\nΔ'
+                    c.exchange(self.source, self.target, sender, "work-order", text, "0"*24, direct)
+                    self.assertEqual([i for i, _ in calls], [other] if direct else [sender, other, sender])
+                    data = json.loads(calls[int(not direct)][1].split("\n", 1)[1])
+                    self.assertEqual((data["body"], data["reply_to"], data["kind"]), (text, "0"*24, "work-order"))
+                    if not direct:
+                        self.assertIn("outlined", calls[-1][1])
+
+    def test_preflight_unlocks(self):
+        args = ["courier.py", "--claude", self.source, "--codex", self.target, "--from", "codex",
+                "--message", "hello"]
+        with patch.object(c.sys, "argv", args), patch.object(c, "exchange", side_effect=c.Stop()):
+            self.assertRaises(c.Stop, c.main)
+            self.assertFalse(list((self.home / ".courier").glob("*.lock")))
+
+    def test_status_never_sends(self):
+        args = ["courier.py", "--claude", self.source, "--codex", self.target, "--status"]
+        with (patch.object(c.sys, "argv", args), patch.object(c, "binary"),
+              patch.object(c, "claude_state", return_value="idle"),
+              patch.object(c, "codex_state", return_value=("loaded", None)),
+              patch.object(c, "probe") as probe, patch.object(c, "exchange") as send):
+            c.main()
+            probe.assert_not_called()
+            send.assert_not_called()
+
+    def test_busy_before_dispatch(self):
+        with (patch.object(c, "binary"), patch.object(c, "check_auth"), patch.object(c, "check_queue"),
+              patch.object(c, "codex_state"), patch.object(c, "claude_state", return_value="busy"),
+              patch.object(c, "codex_turn") as send):
+            self.assertRaises(c.Stop, c.exchange, self.source, self.target, "codex", "message", "hello")
+            send.assert_not_called()
+
+    def test_payload_limits(self):
+        for body in ["", "    ", "x"*4001, "a\x00b"]:
+            self.assertRaises(c.Stop, c.exchange, self.source, self.target, "claude", "message", body)
 
 
 if __name__ == "__main__":
