@@ -1,4 +1,4 @@
-# Courier v0.2.0
+# Courier v0.3.0 development build
 
 Send a message or a work order between two existing Claude Code and Codex sessions on Windows. Courier chooses the delivery path, waits for one linked reply and returns it to the sender. No chat window, permanent daemon or Python dependencies are needed.
 
@@ -38,6 +38,25 @@ Replace the ID placeholder with a previous Courier ID. The link is a reference s
 
 Standard output contains JSON lines. Look for the reply event with body and reply_to, followed by confirmed with the matching id. A stopped event or nonzero exit means the exchange was not confirmed. Do not automatically retry.
 
+## Execute a bounded work order
+
+The default work order still requests a plan. To produce a finished artifact, generate a UUID once per job and keep it. Execution is explicit and limited to a single Markdown, text or JSON file under the current user's private Courier directory.
+
+```powershell
+$id = [guid]::NewGuid().ToString()
+$id
+python courier.py --route team --from claude --kind work-order --execute $id --format json --require checks --message "Create a JSON object with a checks array listing three release checks."
+python courier.py --order-status $id
+```
+
+Use `--format md`, `txt` or `json`. Repeat `--require` to require literal text or nonempty top-level JSON keys. These are structural checks only. Review content before use. The receiving model drafts the deliverable from the request. Courier validates it and publishes a new file locally using a hard link. The local volume must support hard links. This feature does not grant shell access, edit a working tree or execute generated code.
+
+The private order folder is `~/.courier/orders/<UUID>/`. Keep it to preserve duplicate protection. Reusing the UUID checks the existing order and stops before sending again. A new UUID represents new work. Never create a new ID just to retry uncertain delivery.
+
+- A reserved or dispatching record after interruption needs inspection. An unconfirmed order may have reached its receiver.
+- A saved result exists even if the return trip failed. Use the local status command to check the SHA-256 before recovery. It never resends.
+- Confirmed means the sender acknowledged the result, or Courier returned its location to the caller in direct mode.
+
 ## Routing and limits
 
 Courier reads the local Codex session index, queue count, writer lock and new transcript entries. With an existing writer it queues once and waits for the original session. Without a writer it queues once and resumes via a temporary read-only stdio app-server. It matches the exact queued prompt and completed turn ID. It never switches paths and requeues after dispatch. Loaded includes busy sessions, so delivery may wait behind another turn. The history wait is bounded to 120 seconds.
@@ -48,7 +67,7 @@ The Windows writer-lock convention, paginated JSONL history and SQLite schemas a
 
 ## Trust and recovery
 
-Use only trusted pairs you control. This tool is intended for text, analysis and planning. Claude runs with tools disabled. A temporary Codex worker uses a read-only sandbox. An already loaded Codex session retains its existing permissions. The no-tools instruction is not a security boundary. Never send secrets, credentials or untrusted work orders. Text may appear in local process arguments, output logs and both histories.
+Use only trusted pairs you control. Use this tool for correspondence, planning and bounded document production. Claude runs with tools disabled. A temporary Codex worker uses a read-only sandbox. An already loaded Codex session retains its existing permissions. The no-tools instruction is not a security boundary. Never send secrets, credentials or untrusted work orders. Text may appear in local process arguments, output logs and both histories.
 
 Courier creates exclusive `~/.courier/<UUID>.lock` files for the pair. A failure before dispatch releases them. An uncertain delivery leaves them in place. Check the original ID in both histories and inspect pending work before removing only the affected locks. Never remove locks while a courier is running. There is no automatic retry, cross-machine deduplication or exactly-once guarantee.
 

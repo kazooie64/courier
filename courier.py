@@ -1,6 +1,7 @@
 """Exchange messages and work orders between existing Claude Code and Codex sessions."""
 import argparse
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ def require(ok, message):
 
 def log(event, **data):
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    print(json.dumps(dict(utc=stamp, event=event, **data)), flush=True)
+    print(json.dumps(dict(data, utc=stamp, event=event)), flush=True)
 
 
 def environment():
@@ -108,7 +109,7 @@ def enqueue(cli, target, message):
 
 
 def receive(send, get, target, dispatch, expected):
-    send("initialize", {"clientInfo": {"name": "courier", "version": "0.2.0"}}, 1)
+    send("initialize", {"clientInfo": {"name": "courier", "version": "0.3.0-dev"}}, 1)
     turn = None
     answers = []
     stage = 1
@@ -297,7 +298,92 @@ def codex_turn(cli, target, prompt, expected):
     return answer
 
 
-def exchange(source, target, origin, kind, body, reply_to=None, direct=False):
+class Order:
+    """Claim an order before sending. No provider chooses paths or commands."""
+
+    def __init__(self, order_id, fmt, required):
+        self.id = str(UUID(str(order_id)))
+        require(fmt in {"md", "txt", "json"}, "Unsupported format")
+        self.fmt = fmt
+        self.required = list(required)
+        require(len(required) <= 10 and all(0 < len(s.strip()) <= 80 for s in required),
+                "Use up to ten requirements of 1-80 characters")
+        self.path = Path.home() / ".courier" / "orders" / self.id
+        self.output = self.path / ("result." + fmt)
+        self.record = {"order_id": self.id, "format": fmt}
+
+    def reserve(self, mid, origin, body):
+        try:
+            self.path.mkdir(mode=0o700, parents=True, exist_ok=False)
+        except FileExistsError:
+            self.inspect()
+            raise Stop("Order already reserved. Inspect it with --order-status")
+        self.update("reserved", message_id=mid, sender=origin,
+                    request_sha256=hashlib.sha256(body.encode()).hexdigest())
+
+    def update(self, state, **fields):
+        self.record.update(fields, state=state,
+                           updated_at=datetime.datetime.now(datetime.timezone.utc).isoformat())
+        temp = self.path / "status.tmp"
+        with temp.open("x", encoding="utf8") as stream:
+            json.dump(self.record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(self.path / "status.json")
+        log("order", **self.record)
+
+    def inspect(self):
+        status = self.path / "status.json"
+        require(self.path.is_dir(), "Unknown order")
+        require(status.exists(), "Interrupted reservation. Do not resend")
+        record = json.loads(status.read_text(encoding="utf8"))
+        if "sha256" in record:
+            require(record["format"] in {"md", "txt", "json"}, "Invalid manifest")
+            result = self.path / ("result." + record["format"])
+            require(result.is_file() and hashlib.sha256(result.read_bytes()).hexdigest()
+                    == record["sha256"], "Output missing or changed")
+            log("verified", path=str(result))
+        log("order", **record)
+
+    def save(self, value):
+        require(0 < len(value.strip()) <= 4000 and "\x00" not in value,
+                "Invalid output length or content")
+        require(not value.startswith(chr(96) * 3), "Unexpected code fence")
+        if self.fmt == "json":
+            def unique(pairs):
+                require(len(dict(pairs)) == len(pairs), "Duplicate JSON keys")
+                return dict(pairs)
+
+            try:
+                obj = json.loads(value, object_pairs_hook=unique)
+                require(isinstance(obj, dict) and obj, "Expected a nonempty JSON object")
+                json.dumps(obj, allow_nan=False)
+            except ValueError:
+                raise Stop("Invalid JSON output")
+            require(all(key in obj and obj[key] not in (None, "", [], {})
+                        and (not isinstance(obj[key], str) or obj[key].strip())
+                        for key in self.required),
+                    "Missing or empty required JSON key")
+        else:
+            require(all(s in value for s in self.required), "Missing required text")
+        data = (value.rstrip() + "\n").encode("utf8")
+        digest = hashlib.sha256(data).hexdigest()
+        temp = self.path / "validated.tmp"
+        with temp.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Publish a completed file only if its destination is absent.
+        os.link(temp, self.output)
+        temp.unlink()
+        require(self.output.read_bytes() == data, "Output verification failed")
+        self.update("saved", sha256=digest, size=len(data))
+        log("artifact", path=str(self.output), order_id=self.id)
+        return digest
+
+
+def exchange(source, target, origin, kind, body, reply_to=None, direct=False, order=None):
+    require(order is None or kind == "work-order", "Only work orders may execute")
     require(body.strip() and len(body) <= 4000 and "\x00" not in body, "Use 1-4000 text characters")
     claude, codex = binary("claude"), binary("codex")
     check_auth(claude, codex)
@@ -312,6 +398,9 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False):
     mid = secrets.token_hex(12)
     packet = dict(id=mid, kind=kind, sender=origin, recipient=receiver,
                   reply_to=reply_to, body=body)
+    if order:
+        order.reserve(mid, origin, body)
+        packet.update(order_id=order.id, output_format=order.fmt, required=order.required)
     data = json.dumps(packet, ensure_ascii=False)
     log("begin", id=mid, kind=kind, sender=origin, reply_to=reply_to)
 
@@ -333,17 +422,31 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False):
     instruction = ("Review this work order. State whether you accept, decline or need clarification, "
                    "and address its requested planning deliverable. Do not execute the work."
                    if kind == "work-order" else "Answer the sender's message.")
+    if order:
+        instruction = ("Complete the deliverable now using only the provided input. "
+                       "Return the finished contents after the reply prefix, without a wrapper, "
+                       "code fences, commentary or promises. For JSON use a nonempty object with "
+                       "the required top-level keys. For text and Markdown include each required "
+                       "literal substring. If unable, respond DECLINED without the reply prefix.")
+        order.update("dispatching")
     response = deliver(receiver, rules + instruction +
                        f" Use one final answer starting with REPLY {mid} followed by a space "
                        "and your substantive response (maximum 4000 characters).\n" + data,
                        lambda a: a.startswith(prefix) and 0 < len(a[len(prefix):].strip()) <= 4000)
     answer = response[len(prefix):].strip()
-    log("reply", reply_to=mid, body=answer)
+    if order:
+        digest = order.save(answer)
+        answer = json.dumps(dict(order_id=order.id, sha256=digest, status="saved",
+                                 filename=order.output.name, content=answer), ensure_ascii=False)
+    else:
+        log("reply", reply_to=mid, body=answer)
     if not direct:
         receipt = "RECEIVED " + mid
         reply = json.dumps(dict(reply_to=mid, sender=receiver, body=answer), ensure_ascii=False)
         deliver(origin, rules + f"Record this incoming reply. Reply exactly {receipt}\n" + reply,
                 lambda a: a == receipt)
+    if order:
+        order.update("confirmed", return_route="stdout" if direct else origin)
     log("confirmed", id=mid, return_route="stdout" if direct else origin)
 
 
@@ -387,7 +490,23 @@ def main():
     inputs.add_argument("--stdin", action="store_true", help="Read text on stdin")
     parser.add_argument("--unloaded", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--allow-idle", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--execute", type=UUID, help="Execute one work order with this stable UUID")
+    parser.add_argument("--format", choices=["md", "txt", "json"], help="Result format")
+    parser.add_argument("--require", action="append", default=[], help="Required text or JSON key")
+    parser.add_argument("--order-status", type=UUID, help="Check an existing order locally")
     args = parser.parse_args()
+    if args.order_status:
+        if any((args.execute, args.status, args.origin, args.message is not None, args.file,
+                args.stdin, args.format, args.require)):
+            parser.error("Use --order-status alone")
+        Order(args.order_status, "txt", []).inspect()
+        return
+    if args.execute:
+        if not args.origin or args.kind != "work-order" or not args.format:
+            parser.error("--execute requires --from, --kind work-order and --format")
+    elif args.format or args.require:
+        parser.error("--format and --require need --execute")
+    order = Order(args.execute, args.format, args.require) if args.execute else None
     body = args.message
     if args.file:
         with args.file.open(encoding="utf-8-sig") as file:
@@ -433,15 +552,18 @@ def main():
     try:
         if args.origin:
             exchange(str(args.claude), str(args.codex), args.origin, args.kind, body,
-                     args.reply_to, args.direct)
+                     args.reply_to, args.direct, order)
         else:
             probe(str(args.claude), str(args.codex), True)
-    except BaseException:
-        if delivery_started:
-            log("check_before_retry", reason="Delivery may have started. Locks retained")
-        else:
+    except BaseException as error:
+        if not delivery_started:
             for lock in held:
                 lock.unlink()
+        if order and order.record.get("state") in {"reserved", "dispatching"}:
+            order.update("unconfirmed" if delivery_started else "not_sent",
+                         reason=str(error) if isinstance(error, Stop) else type(error).__name__)
+        if delivery_started:
+            log("check_before_retry", reason="Delivery may have started. Locks retained")
         raise
     for lock in held:
         lock.unlink()
