@@ -99,3 +99,14 @@ class WorktreeTests(unittest.TestCase):
                               "def valid(n):\n    " + code)
         for target in ["../foo:fn", "test_sample:fn", "x:y:z"]:
             self.assertRaises(CodeError, CodeJob, self.repo, target, self.cases)
+
+
+class RouteTests(unittest.TestCase):
+    def test_windows_device_routes(self):
+        cases = json.loads(Path(__file__).with_name("route_cases.json").read_text(encoding="utf8"))
+        for case in cases:
+            self.assertIs(courier.valid_route_name(*case["args"]), case["expected"])
+        for prefix in ("COM", "lPt"):
+            for digit in "123456789":
+                self.assertFalse(courier.valid_route_name(prefix + digit))
+        self.assertTrue(courier.valid_route_name("AUX_"))

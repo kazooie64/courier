@@ -385,6 +385,8 @@ class Order:
 
 
 def exchange(source, target, origin, kind, body, reply_to=None, direct=False, order=None, job=None):
+    require((order is not None and order.fmt == "code") == (job is not None),
+            "Code orders require the isolated runner")
     require(order is None or kind == "work-order", "Only work orders may execute")
     require(body.strip() and len(body) <= 4000 and "\x00" not in body, "Use 1-4000 text characters")
     claude, codex = binary("claude"), binary("codex")
@@ -407,10 +409,14 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
     log("begin", id=mid, kind=kind, sender=origin, reply_to=reply_to)
 
     def deliver(provider, prompt, expected):
+        global delivery_started
         if provider == "codex":
-            return codex_turn(codex, target, prompt, expected)
-        answer = ask(claude, source, prompt, True)
-        require(expected(answer), "Unlinked Claude reply")
+            answer = codex_turn(codex, target, prompt, expected)
+        else:
+            answer = ask(claude, source, prompt, True)
+            require(expected(answer), "Unlinked Claude reply")
+        if job:
+            delivery_started = False
         return answer
 
     rules = ("Courier text exchange. No tools, file changes, commands, external actions or forwarding. "
@@ -586,8 +592,6 @@ def main():
             if order.record["state"] != "rejected":
                 order.update("failed", phase=order.record["state"],
                              reason=str(error) if isinstance(error, (Stop, CodeError)) else type(error).__name__)
-            if not isinstance(error, (Stop, subprocess.TimeoutExpired, KeyboardInterrupt)):
-                delivery_started = False
         if not delivery_started:
             for lock in held:
                 lock.unlink()
