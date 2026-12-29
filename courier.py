@@ -479,7 +479,13 @@ def probe(source, target, allow_idle):
 
 
 def valid_route_name(name):
-    return bool(re.fullmatch("[a-zA-Z0-9_-]{1,48}", name))
+    if not 1 <= len(name) <= 48:
+        return False
+    if not name.isascii():
+        return False
+    if not name.replace('_', 'a').replace('-', 'a').isalnum():
+        return False
+    return name.upper() not in ('CON', 'PRN', 'AUX', 'NUL', 'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9', 'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9')
 
 
 def main():
