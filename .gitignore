@@ -1,0 +1,9 @@
+*
+!/.gitignore
+!/courier.py
+!/test_courier.py
+!/README.md
+!/LICENSE
+!/.github/
+!/.github/workflows/
+!/.github/workflows/tests.yml
