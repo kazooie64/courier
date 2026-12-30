@@ -1,4 +1,4 @@
-# Department handoffs (0.4 development branch)
+# Department handoffs in Courier v0.4.0
 
 Use `python -B handoff.py` in the Courier checkout. Existing `courier.py --route` pairs are unchanged. This Windows feature connects one named Codex session and one named Claude Code session on the same trusted local account. It uses subscription logins and the same default profiles as Courier. No daemon or dashboard is needed.
 
@@ -9,6 +9,26 @@ Create a private JSON array at `~/.courier/departments.json`. For each endpoint 
 - `provider` (codex or claude), `id` (existing UUID), `project` (absolute working directory), `name` (exact current title) and `aliases` (nonempty list, canonical provider-qualified alias first).
 - For Claude include `history`, the absolute JSONL path in the default Claude projects directory. The UUID, project and most recent name must match. Codex uses its local index and existing paginated history. Ambiguity or changed bindings stop delivery.
 - For approved file pairs set absolute `outbox` on the sender, `inbox` on the recipient and a shared `references` directory on both endpoints. Precreate these local directories outside Git. Omit file settings on text-only endpoints. Choose dedicated roots with trusted writers. Paths, names, manifests, messages and history are private. Never put secrets in them.
+
+Replace every placeholder and example path before use. Reverse transfers use the opposite endpoint's inbox and outbox.
+
+```json
+[
+  {
+    "provider": "codex", "id": "<Codex UUID>", "name": "<Codex title>",
+    "aliases": ["codex.team"], "project": "C:/Projects/team",
+    "inbox": "C:/Exchange/codex/in", "outbox": "C:/Exchange/codex/out",
+    "references": "C:/Exchange/shared"
+  },
+  {
+    "provider": "claude", "id": "<Claude UUID>", "name": "<Claude title>",
+    "aliases": ["claude.team"], "project": "C:/Projects/team",
+    "history": "C:/Users/<user>/.claude/projects/<project>/<Claude UUID>.jsonl",
+    "inbox": "C:/Exchange/claude/in", "outbox": "C:/Exchange/claude/out",
+    "references": "C:/Exchange/shared"
+  }
+]
+```
 
 Run `python -B handoff.py inventory` to inspect identities without sending. Identified means the local binding checks passed. It does not guarantee availability or receipt. Directory names are exact case-insensitive matches. Never guess a destination based on similar titles.
 

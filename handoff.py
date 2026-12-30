@@ -71,8 +71,10 @@ def pair(sender, recipient):
     items = directory()
     a, b = lookup(sender, items), lookup(recipient, items)
     check({a["provider"], b["provider"]} == {"claude", "codex"}, "Need opposite providers")
-    identity(a)
-    identity(b)
+    for item in (a, b):
+        check(item["aliases"] and item["aliases"][0].strip(), "Missing canonical alias")
+        check(lookup(item["aliases"][0], items) == item, "Canonical alias conflict")
+        identity(item)
     return a, b
 
 
@@ -387,10 +389,11 @@ def transfer(args):
         if args.action == "send":
             a, b = pair(args.sender, args.recipient)
             check(not args.defer or b["provider"] == "codex", "Deferred target must be Codex")
-            check(0 < len(args.message.strip()) <= 4000, "Invalid message")
+            check(0 < len(args.message) <= 4000 and args.message.strip(), "Invalid message")
             files = snapshot(a, b, args.file, args.folder, args.witness)
             manifest = dict(id=key, sender=a["aliases"][0], recipient=b["aliases"][0],
                             message=args.message, files=files)
+            check(len(json.dumps(manifest)) < 16000, "Manifest too large")
             if (path / "state.json").exists():
                 old = read(path)
                 check(old["digest"] == fingerprint(manifest), "Duplicate ID with different payload")

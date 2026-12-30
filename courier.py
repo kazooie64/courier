@@ -111,7 +111,7 @@ def enqueue(cli, target, message):
 
 
 def receive(send, get, target, dispatch, expected):
-    send("initialize", {"clientInfo": {"name": "courier", "version": "0.3.0"}}, 1)
+    send("initialize", {"clientInfo": {"name": "courier", "version": "0.4.0"}}, 1)
     turn = None
     answers = []
     stage = 1

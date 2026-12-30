@@ -60,6 +60,11 @@ class Handoffs(unittest.TestCase):
         self.assertRaises(FileNotFoundError, h.transfer, self.args)
         self.ask.assert_not_called()
 
+    def test_colliding_canonical_alias(self):
+        self.a["aliases"][0] = self.b["aliases"][0]
+        self.assertRaisesRegex(ValueError, "Ambiguous", h.transfer, self.args)
+        self.ask.assert_not_called()
+
     def test_duplicate_and_reference(self):
         h.transfer(self.args)
         h.transfer(self.args)
