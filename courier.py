@@ -111,7 +111,7 @@ def enqueue(cli, target, message):
 
 
 def receive(send, get, target, dispatch, expected):
-    send("initialize", {"clientInfo": {"name": "courier", "version": "0.3.0"}}, 1)
+    send("initialize", {"clientInfo": {"name": "courier", "version": "0.4.0"}}, 1)
     turn = None
     answers = []
     stage = 1
@@ -281,7 +281,7 @@ def wait_history(history, offset, prompt, timeout=120):
     raise Stop("Queued delivery unconfirmed. Do not resend")
 
 
-def codex_turn(cli, target, prompt, expected):
+def codex_turn(cli, target, prompt, expected, on_queued=None):
     state, history = codex_state(target)
     log("route", provider="codex", state=state)
     offset = history.stat().st_size
@@ -289,6 +289,8 @@ def codex_turn(cli, target, prompt, expected):
     def dispatch():
         require(codex_state(target) == (state, history), "Receiver changed before queueing")
         enqueue(cli, target, prompt)
+        if on_queued:
+            on_queued()
 
     if state == "loaded":
         dispatch()

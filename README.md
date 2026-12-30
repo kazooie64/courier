@@ -1,6 +1,12 @@
-# Courier v0.3.0
+# Courier v0.4.0
 
 Send a message or a work order between two existing Claude Code and Codex sessions on Windows. Courier chooses the delivery path, waits for one linked reply and returns it to the sender. No chat window, permanent daemon or Python dependencies are needed.
+
+## New in v0.4.0
+
+[Department handoffs](HANDOFF.md) add private name and alias routing, local text and binary copies, shared folder references and linked delivery receipts. A separate process verifies destination byte counts and SHA-256. A queued message still needs a matching receipt.
+
+Extract the complete ZIP. Keep `courier.py`, `code_order.py` and `handoff.py` together. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
 
 ## Quick start
 
