@@ -43,11 +43,27 @@ def scope(args, body, project, route_hash, job):
                           cases_sha256=digest(json.dumps(job.cases))) if job else None)
 
 
+def _read_attempt(path):
+    try:
+        return json.loads((path / "status.json").read_text(encoding="utf8"))
+    except FileNotFoundError:
+        # Initialization may stop before the first atomic status write.
+        # A launch always requires the durable claim marker. Only an
+        # existing, unclaimed directory can safely be treated as unsent.
+        if not path.is_dir():
+            raise
+        try:
+            (path / "consumed").lstat()
+        except FileNotFoundError:
+            return dict(id=path.name, state="not_sent", initialization_incomplete=True, started=[])
+        raise Halt("Claimed attempt has no status. Inspect before sending") from None
+
+
 def inspect(directory, key):
-    data = json.loads((directory / "attempts" / key / "status.json").read_text(encoding="utf8"))
+    data = _read_attempt(directory / "attempts" / key)
     return {k: data[k] for k in ("id", "state", "updated_at", "scope_hash", "expires",
                                 "claimed_at", "stopped_before_launch", "started", "reply_to", "reply_hash",
-                                "confirmation") if k in data}
+                                "confirmation", "initialization_incomplete") if k in data}
 
 
 class Attempt:
@@ -87,7 +103,7 @@ class Attempt:
         for other in self.root.iterdir():
             if other == self.path or not other.is_dir():
                 continue
-            prior = json.loads((other / "status.json").read_text(encoding="utf8"))
+            prior = _read_attempt(other)
             if prior["state"] not in ("not_sent", "confirmed") and any(
                     self.data["endpoints"][k] == prior["endpoints"][k] for k in ("claude", "codex")):
                 raise Halt("Unresolved prior attempt. Inspect before sending")

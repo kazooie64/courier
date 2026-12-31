@@ -129,6 +129,33 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.record()["state"], "not_sent")
         self.assertFalse(list(self.root.glob("*.lock")))
 
+    def test_interrupted_initialization_does_not_block_send(self):
+        with patch.object(Path, "replace", side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, self.send)
+        orphan, = (self.root / "attempts").iterdir()
+        self.assertFalse((orphan / "status.json").exists())
+        self.assertFalse((orphan / "consumed").exists())
+        self.cli("--attempt-status", orphan.name)
+        record = json.loads(self.output.getvalue().splitlines()[-1])
+        self.assertTrue(record["initialization_incomplete"])
+        self.assertEqual(record["state"], "not_sent")
+        self.launch.assert_not_called()
+        self.send()
+        self.launch.assert_called_once()
+        self.assertEqual(self.record()["state"], "confirmed")
+
+    def test_missing_claimed_status_fails_closed(self):
+        prior = self.root / "attempts" / ("a" * 24)
+        prior.mkdir(parents=True)
+        (prior / "consumed").touch()
+        self.assertRaises(dispatch_attempt.Halt, self.cli, "--attempt-status", prior.name)
+        self.assertRaises(dispatch_attempt.Halt, self.send)
+        self.launch.assert_not_called()
+        self.assertFalse(list(self.root.glob("*.lock")))
+
+    def test_unknown_attempt_is_not_reported_as_unsent(self):
+        self.assertRaises(FileNotFoundError, self.cli, "--attempt-status", "a" * 24)
+
     def test_uncertain_restart(self):
         self.launch.side_effect = TimeoutError()
         self.assertRaises(TimeoutError, self.send)

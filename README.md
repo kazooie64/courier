@@ -71,7 +71,7 @@ python -B courier.py --attempt-status 000000000000000000000000
 
 This command only reads local metadata. The private folder `~/.courier/attempts/<ID>/` contains endpoint IDs, scope and prompt hashes, a one-use consumption marker, and linked reply evidence by digest. Keep this folder private. The original reply is in the caller output or provider history. Status never returns message text.
 
-- **not_sent** means Courier has no dispatch start recorded. A preflight failure releases its own locks. Check any leftover locks after abrupt termination before starting a fresh request.
+- **not_sent** means Courier has no dispatch start recorded. If initialization stopped before the first status write and no claim exists, the status includes "initialization_incomplete" and future sends can proceed. A missing status after a claim blocks dispatch until inspected. A preflight failure releases its own locks. Check any leftover locks after abrupt termination before starting a fresh request.
 - **uncertain** means delivery may have started. Stop and inspect the original pair, queue, caller output and order records. Preserve the attempt and locks. Restart does not resend. Even missing locks do not clear an unresolved record. There is no automatic or CLI override for uncertainty in this build.
 - **confirmed** means a matching linked response and the expected final confirmation completed. Do not repeat it. A crash during cleanup can leave stale locks.
 
