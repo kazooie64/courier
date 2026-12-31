@@ -71,7 +71,10 @@ class Direct(unittest.TestCase):
         self.assertEqual(Path.cwd(), self.project)
         self.assertEqual(flag, "--session-id" if self.selector[0] == "--new-claude" else "--resume")
         prompt = args[-1]
+        self.assertNotIn(os.environ["CODEX_THREAD_ID"], prompt)
         packet = json.loads(prompt.splitlines()[-1])
+        self.assertEqual(packet["sender"], "invoking caller")
+        self.assertEqual(packet["sender_provider"], "codex")
         self.assertEqual((packet["id"], packet["kind"]), (self.key, self.kind))
         if self.mode == "interrupt":
             raise KeyboardInterrupt
@@ -113,7 +116,9 @@ class Direct(unittest.TestCase):
             self.key = uuid4().hex[:24]
             self.kind = "work-order" if i % 2 else "message"
             result = self.execute(self.preview())
-            self.assertEqual(result[0]["endpoints"]["codex"], os.environ["CODEX_THREAD_ID"])
+            self.assertEqual(result[0]["endpoints"], {"claude": self.dest})
+            self.assertEqual(result[0]["sender"], "invoking caller")
+            self.assertEqual(result[0]["sender_provider"], "codex")
             self.assertEqual(result[-2]["reply_to"], self.key)
             self.assertEqual(result[-2]["body"], "answer")
             self.assertEqual(self.status()["receipt_id"], self.key)
@@ -253,4 +258,46 @@ class Direct(unittest.TestCase):
         os.environ["CLAUDE_CONFIG_DIR"] = str(self.home / "other")
         with self.assertRaises(Halt):
             self.preview()
+        self.cli.assert_not_called()
+
+    def test_other_readable_hint_is_never_an_endpoint(self):
+        hint = str(uuid4())
+        os.environ["CODEX_THREAD_ID"] = hint
+        root = self.home / ".courier"
+        prior = root / "attempts" / uuid4().hex[:24]
+        prior.mkdir(parents=True)
+        (prior / "status.json").write_text(json.dumps(dict(
+            state="uncertain", endpoints=dict(claude=str(uuid4()), codex=hint))))
+        lock = root / (hint + ".lock")
+        lock.write_text("other owner")
+        preview = self.execute()[0]
+        result = self.execute(preview["binding"])
+        journal = json.loads((root / "attempts" / self.key / "status.json").read_text())
+        self.assertNotIn(hint, json.dumps([preview, result, journal, self.status()]))
+        self.assertEqual(journal["endpoints"], {"claude": self.dest})
+        self.assertEqual(self.status()["sender"], "invoking caller")
+        self.assertEqual(self.status()["sender_provider"], "codex")
+        self.assertEqual(self.status()["reply_destination"], "caller stdout")
+        self.assertEqual(result[-2]["body"], "answer")
+        self.assertEqual(lock.read_text(), "other owner")
+
+    def test_uncertain_holds_only_receiver_and_allows_unrelated_pair(self):
+        self.check_failure("interrupt")
+        root = self.home / ".courier"
+        hint = os.environ["CODEX_THREAD_ID"]
+        self.assertEqual([p.stem for p in root.glob("*.lock")], [self.dest])
+        pair = dict(claude=str(uuid4()), codex=hint)
+        c.dispatch_attempt.Attempt(root, dict(endpoints=pair), lambda: None).claim()
+        pair["claude"] = self.dest
+        with self.assertRaisesRegex(Halt, "Unresolved prior"):
+            c.dispatch_attempt.Attempt(root, dict(endpoints=pair), lambda: None).claim()
+
+    def test_existing_recipient_lock_stops_send(self):
+        root = self.home / ".courier"
+        root.mkdir()
+        lock = root / (self.dest + ".lock")
+        lock.write_text("other owner")
+        with self.assertRaisesRegex(c.Stop, "Session locked"):
+            self.execute(self.preview())
+        self.assertEqual(lock.read_text(), "other owner")
         self.cli.assert_not_called()

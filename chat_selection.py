@@ -1,4 +1,4 @@
-"""Project-scoped Claude Code discovery and direct caller verification."""
+"""Project-scoped Claude Code discovery and direct metadata access checks."""
 import hashlib
 import json
 import os
@@ -96,45 +96,45 @@ def inventory(project):
     return chats, skipped
 
 
-def caller_id():
+def thread_hint():
     try:
         return str(UUID(os.environ["CODEX_THREAD_ID"]))
     except (KeyError, ValueError):
-        raise Halt("Current Codex thread unavailable. Run inside a supported Codex host") from None
+        raise Halt("Codex metadata hint unavailable. Run inside a supported Codex host") from None
 
 
-def read_sender(send, get, target):
+def read_metadata(send, get, target):
     send("initialize", {"clientInfo": {"name": "courier", "version": "0.4.0"}}, 1)
     for step in (1, 2):
         event = get()
         while "id" not in event:
             event = get()
         ensure(event["id"] == step and "result" in event and "error" not in event,
-               "Codex cannot verify this caller without history")
+               "Codex thread metadata unavailable")
         if step == 1:
             send("initialized", {}, None)
             send("thread/read", {"threadId": target, "includeTurns": False}, 2)
     return event["result"]["thread"]
 
 
-def verify_sender(thread, sender, cwd):
-    ensure(isinstance(thread, dict) and thread.get("id") == sender
+def verify_metadata(thread, hint, cwd):
+    ensure(isinstance(thread, dict) and thread.get("id") == hint
            and thread.get("cwd") and project_path(Path(thread["cwd"])) == cwd
            and not thread.get("archived") and not thread.get("turns"),
-           "Current Codex thread or project could not be verified")
+           "Codex metadata or project mismatch")
 
 
 class Selection:
     def __init__(self, args):
         self.args = args
-        self.sender = caller_id()
+        self.hint = thread_hint()
         self.cwd = Path.cwd().resolve()
         self.project = project_path(args.project)
         self.new = args.new_claude is not None
         self.record = self.resolve()
         self.session = self.record["session"]
         self.path = folder(self.project) / (self.session + ".jsonl")
-        self.binding = digest(json.dumps([self.sender, str(self.cwd), str(self.project),
+        self.binding = digest(json.dumps([self.hint, str(self.cwd), str(self.project),
                                           self.record, self.new], sort_keys=True))
 
     def resolve(self):
@@ -166,8 +166,8 @@ class Selection:
         return found[0]
 
     def check(self):
-        ensure(caller_id() == self.sender and project_path(self.args.project) == self.project
-               and self.resolve() == self.record, "Sender or selected chat changed. Refresh selection")
+        ensure(thread_hint() == self.hint and project_path(self.args.project) == self.project
+               and self.resolve() == self.record, "Metadata hint or selected chat changed. Refresh selection")
 
     def receipt(self, prompt, attempt):
         identity, data = read_file(self.path)

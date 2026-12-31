@@ -37,14 +37,16 @@ $preview | ConvertTo-Json -Depth 6
 
 For unique title selection use `@('--claude-title','Game Desk')` instead. Duplicate titles or incomplete discovery require a UUID. For **creation only**, choose `@('--new-claude',[guid]::NewGuid().ToString())` before constructing the request. This depends on Claude supporting an unused explicit `--session-id`. Existing chats always use `--resume`. Add `--kind work-order` for planning only. This path excludes execution.
 
-Check both IDs, project, creation intent, request ID and payload digest. Save the request ID before sending. The binding detects drift and provides no authority. Preview is offline. Only after reviewing the preview, run the first command below once. The second reads local status.
+Check the Claude session ID, project, creation intent, request ID and payload digest. Save the request ID before sending. The binding detects drift and provides no authority. Preview is offline. Only after reviewing the preview, run the first command below once. The second reads local status.
 
 ```powershell
 python -B $courier @request --send --binding $preview.binding
 python -B $courier --attempt-status $id
 ```
 
-The trusted invoking Codex host must supply its current `CODEX_THREAD_ID`. Never set it manually. It is a hint, **not caller authentication**. Send checks both subscription logins and requires the default local Codex app-server to return that same thread and working directory via `thread/read` with turns excluded. No Codex turn is launched. This checks metadata access under the local profile. It cannot prove which process invoked Courier, detect every account switch or attest ownership of local transcripts. Use a trusted single-user profile. A UI-readable thread might be unavailable to a separate app-server, especially without a rollout. In that case stop. There is no automatic alternate sender. These contracts have synthetic coverage only.
+**The sender is the invoking caller.** Codex is the sender provider. Courier cannot authenticate a particular calling thread. Even another readable thread in the same project can satisfy the metadata check. Only the Claude destination is an endpoint and takes a lock. The answer goes to the invoking process on stdout. Courier neither queues a reply to the hinted thread nor attributes the request to it.
+
+Let the host supply `CODEX_THREAD_ID`. Courier binds this hint to the preview and checks both subscription logins at send time. The default local Codex app-server must return matching metadata and a matching working directory via `thread/read` with turns excluded. No Codex turn runs. If metadata is unavailable or the hint changes, delivery stops. Use a trusted single-user profile. Courier cannot detect every account switch or attest transcript ownership. App-only metadata access has synthetic coverage only.
 
 A queued result leaves the attempt uncertain. A verified receipt requires the exact new user prompt, including the request ID, in the selected project's session transcript. A successful CLI result for that session with a linked answer is also required for confirmation. Read `delivery`, `receipt_id` and `reply_to` separately. The reply returns on caller stdout. Confirmation says nothing about work completion. Delayed transcript writes, unsupported formats or interruptions can leave uncertainty. Inspect the original ID and receiver before any retry. Courier retains uncertain locks and refuses reuse of any reserved ID. A different ID is a distinct send.
 
