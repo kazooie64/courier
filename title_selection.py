@@ -1,5 +1,6 @@
 """Offline title resolution for the direct, recipient-only CLI."""
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -82,7 +83,48 @@ def claude_match(title, project, cache):
     return single(matches)
 
 
-def codex_match(title, project):
+def unique_fields(pairs):
+    result = dict(pairs)
+    ensure(len(result) == len(pairs), "Ambiguous Codex history fields")
+    return result
+
+
+def codex_history(path, session, origin, previous):
+    """Validate every session header. Only an unchanged prefix can reuse prior checks."""
+    before = stamp(path)
+    digestor = hashlib.sha256()
+    with path.open("rb") as stream:
+        if previous:
+            ensure(before[:2] == previous["identity"], "Codex history replaced")
+            remaining = previous["size"]
+            while remaining:
+                block = stream.read(min(remaining, 1024 * 1024))
+                ensure(block, "Codex history truncated")
+                digestor.update(block)
+                remaining -= len(block)
+            ensure(digestor.hexdigest() == previous["fingerprint"], "Codex history changed")
+        found = previous is not None
+        for line in stream:
+            ensure(line.endswith(b"\n"), "Incomplete Codex history")
+            digestor.update(line)
+            row = json.loads(line, object_pairs_hook=unique_fields)
+            ensure(isinstance(row, dict) and isinstance(row.get("type"), str),
+                   "Malformed Codex history")
+            if row["type"] == "session_meta":
+                payload = row.get("payload")
+                ensure(isinstance(payload, dict) and payload.get("id") == session
+                       and isinstance(payload.get("cwd"), str)
+                       and project_path(Path(payload["cwd"])) == origin,
+                       "Codex session metadata does not match the selected ID and project")
+                found = True
+            ensure(found, "Missing initial Codex session metadata")
+        ensure(found and stream.tell() == before[2] and stamp(path) == before,
+               "Missing or unstable Codex history")
+    return dict(session=session, identity=before[:2], size=before[2],
+                modified=before[3], fingerprint=digestor.hexdigest())
+
+
+def codex_match(title, project, previous=None):
     root = Path.home() / ".codex"
     db_path = plain(root / "state_5.sqlite")
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
@@ -101,13 +143,7 @@ def codex_match(title, project):
     path = plain(Path(raw.removeprefix("\\\\?\\")))
     ensure(path.is_absolute() and path.is_relative_to(root / "sessions")
            and path.name.endswith(session + ".jsonl"), "Unexpected Codex history path")
-    stat = path.stat()
-    with path.open("rb") as stream:
-        if stat.st_size:
-            stream.seek(-1, os.SEEK_END)
-            ensure(stream.read() == b"\n", "Incomplete Codex history")
-    return origin, path, dict(session=session, identity=(stat.st_dev, stat.st_ino),
-                              size=stat.st_size, modified=stat.st_mtime_ns)
+    return origin, path, codex_history(path, session, origin, previous)
 
 
 class Destination(Selection):
@@ -128,16 +164,24 @@ class Destination(Selection):
             project = project_path(self.args.project) if self.args.project else None
             if self.args.to == "claude":
                 return claude_match(self.args.title, project, self.cache)
-            return codex_match(self.args.title, project)
+            return codex_match(self.args.title, project, getattr(self, "record", None))
         except (ValueError, OSError, sqlite3.Error, TypeError) as exc:
             raise Halt("Incomplete provider metadata or history. Check profile access and --project") from exc
 
-    def check(self):
-        result = self.lookup()
+    def check(self, *, receipt=False):
+        project, path, record = self.lookup()
         stat = self.project.stat()
-        ensure(result == (self.project, self.path, self.record)
+        ensure((project, path, record["session"]) == (self.project, self.path, self.session)
                and self.project_key == (stat.st_dev, stat.st_ino),
                "Selected recipient or project changed. Check the exact title again")
+        if receipt:
+            # The queue must append to the verified original. Pin that new snapshot
+            # for the final check after recording the linked answer.
+            ensure(self.args.to == "codex" and record["size"] > self.record["size"],
+                   "Missing new Codex receiver evidence")
+            self.record = record
+        else:
+            ensure(record == self.record, "Recipient history changed")
 
     def scope(self, body):
         args = self.args

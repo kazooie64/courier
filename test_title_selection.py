@@ -59,7 +59,7 @@ class Titles(unittest.TestCase):
         root = self.home / ".codex"
         path = root / "sessions" / ("rollout-" + sid + ".jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
+        self.append(path, dict(type="session_meta", payload=dict(id=sid, cwd=str(project))))
         self.db = root / "state_5.sqlite"
         with contextlib.closing(sqlite3.connect(self.db)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS threads(id,name,cwd,rollout_path,history_mode,archived)")
@@ -265,3 +265,73 @@ class Titles(unittest.TestCase):
             self.invoke("codex")
         self.assertEqual(lock.read_text(), "in use")
         self.run.assert_not_called()
+
+    def test_wrong_codex_metadata_id(self):
+        self.bad_metadata(dict(id=str(uuid4()), cwd=str(self.proj)))
+
+    def test_wrong_codex_metadata_project(self):
+        self.bad_metadata(dict(id=self.sid, cwd=str(self.alt)))
+
+    def bad_metadata(self, payload):
+        self.path = self.codex()
+        self.path.write_text(json.dumps(dict(type="session_meta", payload=payload)) + "\n")
+        with self.assertRaises(Halt):
+            self.invoke("codex")
+        self.run.assert_not_called()
+        self.assertFalse(self.dir.exists())
+
+    def test_missing_malformed_or_conflicting_metadata(self):
+        path = self.codex()
+        header = path.read_text()
+        for raw in ("", "bad\n", "{}\n", header.rstrip(), '{"type":"session_meta"}\n',
+                    '{"type":"session_meta","payload":[]}\n', "{}\n" + header,
+                    header + header.replace(self.sid, str(uuid4())),
+                    header + header.replace(self.proj.name, self.alt.name),
+                    header.replace(self.sid, 'bad", "id": "' + self.sid)):
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                with self.assertRaises(Halt):
+                    self.invoke("codex", mode="--preview")
+        self.auth.assert_not_called()
+
+    def test_history_change_after_auth(self):
+        self.path = self.codex()
+        def change(*_):
+            self.path.write_bytes(self.path.read_bytes().replace(self.sid.encode(), str(uuid4()).encode()))
+        self.auth.side_effect = change
+        with self.assertRaises(Halt):
+            self.invoke("codex")
+        self.run.assert_not_called()
+
+    def test_identical_metadata_after_resume(self):
+        self.path = self.codex()
+        self.append(self.path, dict(type="session_meta", payload=dict(id=self.sid, cwd=str(self.proj))))
+        self.success("codex")
+
+    def test_wrong_metadata_after_dispatch(self):
+        self.path = self.codex()
+        def dispatch(*args):
+            result = self.provider(*args)
+            self.append(self.path, dict(type="session_meta", payload=dict(id=str(uuid4()), cwd=str(self.proj))))
+            return result
+        self.run.side_effect = dispatch
+        self.assert_unconfirmed()
+
+    def test_wrong_project_after_linked_reply(self):
+        self.path = self.codex()
+        original = c.dispatch_attempt.Attempt.reply
+        def corrupt(attempt, *args):
+            original(attempt, *args)
+            self.path.write_bytes(self.path.read_bytes().replace(self.proj.name.encode(), self.alt.name.encode()))
+        with patch.object(c.dispatch_attempt.Attempt, "reply", corrupt):
+            self.assert_unconfirmed()
+
+    def assert_unconfirmed(self):
+        key = self.invoke("codex", mode="--preview")[0]["request_id"]
+        with self.assertRaises(Halt):
+            self.invoke("codex")
+        state = inspect(self.dir, key)
+        self.assertEqual(state["state"], "uncertain")
+        self.assertNotIn("confirmation", state)
+        self.assertEqual((self.dir / (self.sid + ".lock")).read_text(), key)
+        self.run.assert_called_once()

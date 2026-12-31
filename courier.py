@@ -355,9 +355,7 @@ def codex_turn(cli, target, prompt, expected, on_queued=None):
         answer = wake(cli, target, dispatch, expected)
         require(wait_history(history, offset, prompt, 10) == answer, "History mismatch")
     if getattr(_active, "named", False):
-        stat = history.stat()
-        require((stat.st_dev, stat.st_ino) == _active.selection.record["identity"],
-                "Codex history replaced")
+        _active.selection.check(receipt=True)
         _active.update("uncertain", delivery="receipt_verified", receipt_id=_active.id)
         log("receipt_verified", id=_active.id)
     require(expected(answer), "Unlinked Codex reply")
@@ -527,6 +525,8 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
         digest = order.save(answer)
         answer = json.dumps(dict(order_id=order.id, sha256=digest, status="saved",
                                  filename=order.output.name, content=answer), ensure_ascii=False)
+    elif getattr(_active, "named", False) and receiver == "codex":
+        return answer
     else:
         log("reply", reply_to=mid, body=answer)
     if not direct:
@@ -795,12 +795,15 @@ def main():
         attempt.claim()
         _active = attempt
         if args.origin:
-            exchange(summary["endpoints"].get("claude"), summary["endpoints"].get("codex"),
-                     args.origin, args.kind, body,
-                     args.reply_to, args.direct, order, job)
+            answer = exchange(summary["endpoints"].get("claude"), summary["endpoints"].get("codex"),
+                              args.origin, args.kind, body, args.reply_to, args.direct, order, job)
         else:
             probe(str(args.claude), str(args.codex), True)
+        if named and args.to == "codex":
+            selection.check()
         attempt.finish()
+        if named and args.to == "codex":
+            log("reply", reply_to=attempt.id, body=answer)
         log("confirmed", id=attempt.id, return_route=summary["reply_destination"],
             **({"delivery": "replied", "work_completed": False} if named else {}))
     except BaseException as error:
