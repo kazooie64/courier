@@ -19,3 +19,10 @@
 !/test_chat_selection.py
 !/title_selection.py
 !/test_title_selection.py
+!/install_skill.py
+!/test_install_skill.py
+!/skills/
+!/skills/courier/
+!/skills/courier/SKILL.md
+!/skills/courier/agents/
+!/skills/courier/agents/openai.yaml

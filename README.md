@@ -10,6 +10,24 @@ Send a message or a work order between two existing Claude Code and Codex sessio
 
 For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
 
+## Ask from either app
+
+Install once per Windows user from this source checkout after signing in to both local CLIs. No per-chat registration, route files or department lists are needed for messages by name.
+
+```powershell
+python -B install_skill.py
+python -B install_skill.py --check
+```
+
+The installer copies the same skill and a self-contained set of Python modules to the user's [Codex skills](https://developers.openai.com/codex/skills/) under `~/.agents/skills/courier` and [Claude Code skills](https://code.claude.com/docs/en/skills) under `~/.claude/skills/courier`. Use `--host codex` or `--host claude` for one app. Restart the host if the skill is missing. The installer never changes provider credentials or overwrites a different skill. To upgrade, move the previous Courier skill folders outside the discovery directories and rerun setup. To uninstall, move those folders out. Keep local attempt records for recovery.
+
+| Starting chat | Example request |
+| --- | --- |
+| Codex | Ask Claude Code's “Website QA” if the launch checklist is ready. |
+| Claude Code | Send “Build Desk” in Codex a planning request for the next release. |
+
+If the host needs an explicit skill name, start with `$courier` in Codex or `/courier` in Claude Code. Use the exact session title. With duplicate titles, include the intended project. The receiving session must be locally discoverable with enough evidence to verify the reply. A chat visible only in a cloud app may be unavailable.
+
 ## Quick start
 
 Use Python 3.14, Claude Code 2.1.354 and Codex CLI 0.179.0 on Windows with default local profiles. Use trusted native executables on PATH or the default Windows npm installation for Codex. Sign in to Claude Pro or Max and ChatGPT. Courier omits API keys from the child environment and checks login methods.
