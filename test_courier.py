@@ -101,7 +101,7 @@ class Tests(unittest.TestCase):
             self.assertFalse({"ANTHROPIC_API_KEY", "OPENAI_API_KEY"} & c.environment().keys())
 
     def test_failed_run_blocks_retry(self):
-        args = ["courier.py", "--claude", self.source, "--codex", self.target, "--unloaded"]
+        args = ["courier.py", "--claude", self.source, "--codex", self.target, "--send", "--probe"]
         def uncertain(*_):
             c.delivery_started = True
             raise c.Stop()
@@ -114,7 +114,7 @@ class Tests(unittest.TestCase):
     def test_full_route(self):
         marker = "AABBCCDDEEFF-12345678"
         with (patch.object(c, "binary", side_effect=str), patch.object(c, "check_auth"),
-              patch.object(c, "check_queue"), patch.object(c.secrets, "token_hex", return_value=marker[:12]),
+              patch.object(c, "check_queue"), patch.object(c, "attempt_id", return_value=marker[:12]),
               patch.object(c, "ask", side_effect=["PING " + marker, "RECEIVED " + marker]) as ask,
               patch.object(c, "codex_turn", return_value="ACK " + marker)):
             c.probe(self.source, self.target, False)
@@ -176,7 +176,7 @@ class Tests(unittest.TestCase):
                     for name in ("check_auth", "check_queue", "codex_state", "binary"):
                         stack.enter_context(patch.object(c, name))
                     stack.enter_context(patch.object(c, "claude_state", return_value="idle"))
-                    stack.enter_context(patch.object(c.secrets, "token_hex", return_value=mid))
+                    stack.enter_context(patch.object(c, "attempt_id", return_value=mid))
                     calls = []
                     replies = iter((["SEND " + mid] if not direct else []) +
                                    ["REPLY " + mid + " outlined"] + (["RECEIVED " + mid] if not direct else []))
@@ -200,8 +200,8 @@ class Tests(unittest.TestCase):
                         self.assertIn("outlined", calls[-1][1])
 
     def test_preflight_unlocks(self):
-        args = ["courier.py", "--claude", self.source, "--codex", self.target, "--from", "codex",
-                "--message", "hello"]
+        args = ["courier.py", "--claude", self.source, "--codex", self.target, "--send", "--from", "codex",
+                "--direct", "--message", "hello"]
         with patch.object(c.sys, "argv", args), patch.object(c, "exchange", side_effect=c.Stop()):
             self.assertRaises(c.Stop, c.main)
             self.assertFalse(list((self.home / ".courier").glob("*.lock")))
@@ -267,7 +267,7 @@ class Tests(unittest.TestCase):
         order = c.Order(uuid4(), "txt", ["ready"])
         with (patch.object(c, "binary"), patch.object(c, "check_auth"), patch.object(c, "check_queue"),
               patch.object(c, "codex_state"), patch.object(c, "claude_state", return_value="idle"),
-              patch.object(c.secrets, "token_hex", return_value="abc"),
+              patch.object(c, "attempt_id", return_value="abc"),
               patch.object(c, "codex_turn", side_effect=["SEND abc", c.Stop("timeout")]),
               patch.object(c, "ask", return_value="REPLY abc ready")):
             self.assertRaises(c.Stop, c.exchange, self.source, self.target,
@@ -278,15 +278,20 @@ class Tests(unittest.TestCase):
 
     def test_execution_cli(self):
         uid = str(uuid4())
-        args = ["courier.py", "--claude", self.source, "--codex", self.target, "--from", "codex",
+        args = ["courier.py", "--claude", self.source, "--codex", self.target, "--send", "--from", "codex",
                 "--direct", "--kind", "work-order", "--execute", uid, "--format", "txt",
                 "--message", "provide summary", "--require", "ready"]
         with (patch.object(c.sys, "argv", args), patch.object(c, "binary"),
               patch.object(c, "check_auth"), patch.object(c, "claude_state", return_value="idle"),
-              patch.object(c.secrets, "token_hex", return_value="abc"),
+              patch.object(c, "attempt_id", return_value="abc"),
               patch.object(c, "ask", return_value="REPLY abc ready") as ask):
-            c.main()
-            self.assertRaises(c.Stop, c.main)
+            def reply(cli, session, prompt, allow_idle):
+                c._active.start("claude", session, prompt)
+                return "REPLY " + c._active.id + " ready"
+            ask.side_effect = reply
+            with patch.object(c, "attempt_id", side_effect=lambda: c._active.id):
+                c.main()
+                self.assertRaises(c.Stop, c.main)
             ask.assert_called_once()
         with patch.object(c.sys, "argv", ["courier.py", "--order-status", uid]):
             c.main()
