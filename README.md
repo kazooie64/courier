@@ -2,15 +2,17 @@
 
 Send a message or a work order between two existing Claude Code and Codex sessions on Windows. Courier chooses the delivery path, waits for one linked reply and returns it to the sender. No chat window, permanent daemon or Python dependencies are needed.
 
+**Live exchanges count toward the usage limits of each Claude or ChatGPT account they contact.**
+
 ## New in v0.4.0
 
 [Department handoffs](HANDOFF.md) add private name and alias routing, local text and binary copies, shared folder references and linked delivery receipts. A separate process verifies destination byte counts and SHA-256. A queued message still needs a matching receipt.
 
-Extract the complete ZIP. Keep `courier.py`, `code_order.py` and `handoff.py` together. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
+For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
 
 ## Quick start
 
-Use Python 3.14, Claude Code 2.1.354 and Codex CLI 0.179.0 on Windows with default local profiles. Use trusted native executables on PATH or the default Windows npm installation for Codex. Sign in to Claude Pro or Max and ChatGPT. Disable paid fallback and extra usage in your accounts. Runs consume subscription quota. Courier omits API keys from the child environment and checks login methods. It cannot verify billing settings.
+Use Python 3.14, Claude Code 2.1.354 and Codex CLI 0.179.0 on Windows with default local profiles. Use trusted native executables on PATH or the default Windows npm installation for Codex. Sign in to Claude Pro or Max and ChatGPT. Courier omits API keys from the child environment and checks login methods.
 
 In PowerShell, save a private route outside this checkout. Replace the placeholder values with existing session UUIDs and Claude's original project directory. Choose an unused route name.
 
@@ -27,20 +29,68 @@ python courier.py --route team --status
 
 You can also replace `--route team` with `--claude <UUID> --codex <UUID>` when running from Claude's original working directory.
 
+## Preview and send
+
+Use `--preview` for an optional offline check. Use `--send` to start the exchange immediately after preflight. Both commands require a delivery mode (`--direct`, `--full` or `--probe`).
+
+### Direct message from Codex to Claude
+
+Use the team route from Quick start. No priming or new Claude session is needed. Prepare a short local UTF-8 note to preview the route and message.
+
+```powershell
+python -B courier.py --route team --preview --from codex --direct --file .\qa-note.txt
+```
+
+Preview resolves configured UUIDs and project, hashes the exact UTF-8 message after decoding, and displays direction, mode, turn counts and reply destination. It does not authenticate, open a session, write a record or prove who owns a configured UUID. Compare both IDs and the project with your trusted department directory. Stop on any mismatch.
+
+The direct example uses one Claude request and zero Codex turns. The linked answer returns on stdout. To send the note, run the following command.
+
+```powershell
+python -B courier.py --route team --send --from codex --direct --file .\qa-note.txt
+```
+
+The request expires 120 seconds after creation. Every provider turn must begin within that window. The route, file input, project, locks and scope are rechecked before dispatch. Later turns can stop if time runs out. Host approval controls still apply.
+
+| Mode | Codex turns | Claude turns | Result |
+| --- | ---: | ---: | --- |
+| Codex direct | 0 | 1 | stdout |
+| Claude direct | 1 | 0 | stdout |
+| Codex full | 2 | 1 | Codex |
+| Claude full | 1 | 2 | Claude |
+| Explicit probe | 1 | 2 | Claude |
+
+Counts show the maximum conversation turns requested. Code orders use the final sender turn for review. A probe's preview hashes its protocol description, since its challenge is generated during the live run.
+
+### Inspect an attempt offline
+
+Copy the 24-hex attempt ID from the local attempt event. Replace the sample ID below.
+
+```powershell
+python -B courier.py --attempt-status 000000000000000000000000
+```
+
+This command only reads local metadata. The private folder `~/.courier/attempts/<ID>/` contains endpoint IDs, scope and prompt hashes, a one-use consumption marker, and linked reply evidence by digest. Keep this folder private. The original reply is in the caller output or provider history. Status never returns message text.
+
+- **not_sent** means Courier has no dispatch start recorded. A preflight failure releases its own locks. Check any leftover locks after abrupt termination before starting a fresh request.
+- **uncertain** means delivery may have started. Stop and inspect the original pair, queue, caller output and order records. Preserve the attempt and locks. Restart does not resend. Even missing locks do not clear an unresolved record. There is no automatic or CLI override for uncertainty in this build.
+- **confirmed** means a matching linked response and the expected final confirmation completed. Do not repeat it. A crash during cleanup can leave stale locks.
+
+These controls cover the `courier.py` CLI only. The separate `handoff.py` file-transfer commands have their own transfer IDs, dispatch, locks and recovery. See [HANDOFF.md](HANDOFF.md).
+
 ## Send and reply
 
 ```powershell
-python courier.py --route team --from claude --message "What should we check before merging?"
-python courier.py --route team --from codex --kind work-order --file .\review.md
-python courier.py --route team --from claude --reply-to <24-hex-id> --message "Which check should run first?"
+python courier.py --route team --send --full --from claude --message "What should we check before merging?"
+python courier.py --route team --send --full --from codex --kind work-order --file .\review.md
+python courier.py --route team --send --full --from claude --reply-to <24-hex-id> --message "Which check should run first?"
 ```
 
 Replace the ID placeholder with a previous Courier ID. The link is a reference supplied by the caller. Each send receives a fresh ID. Choose one input from `--message`, `--stdin`, or `--file` (UTF-8). Input is limited to 4,000 characters. A file sends its text only. Include the objective, constraints, expected deliverable and acceptance criteria in work orders.
 
 - **Terminal mode** registers the outbound body with the sender, requests a substantive answer from the receiver, and records that reply in the sender's history. The sender confirms receipt. A recipient may decline work. Delivery confirmation does not mean that a task was completed.
-- **Agent mode** adds `--direct` when an agent invokes Courier from a running turn. The agent supplies the outgoing body and gets the answer on standard output. Courier skips both sender turns to avoid waiting on the caller's own queue. The calling agent is responsible for recording the reply. Only the receiving endpoint is contacted.
+- **Agent mode** replaces `--full` with `--direct` when an agent invokes Courier from a running turn. The agent supplies the outgoing body and gets the answer on standard output. Courier skips both sender turns to avoid waiting on the caller's own queue. The calling agent is responsible for recording the reply. Only the receiving endpoint is contacted.
 - **Status** uses `--status` without sending. The locked field describes Courier's pair locks. It does not describe provider queue contents.
-- **Probe** runs the original synthetic round trip when given only a pair of IDs or a route. No manual unloaded flag is needed. Legacy flags are accepted but ignored.
+- **Probe** requires explicit `--preview --probe` or `--send --probe`. Never use a probe for inspection. `--status` queries provider state and is not an offline preview.
 
 Standard output contains JSON lines. Look for the reply event with body and reply_to, followed by confirmed with the matching id. A stopped event or nonzero exit means the exchange was not confirmed. Do not automatically retry.
 
@@ -51,7 +101,7 @@ The default work order still requests a plan. To produce a finished artifact, ge
 ```powershell
 $id = [guid]::NewGuid().ToString()
 $id
-python courier.py --route team --from claude --kind work-order --execute $id --format json --require checks --message "Create a JSON object with a checks array listing three release checks."
+python courier.py --route team --send --full --from claude --kind work-order --execute $id --format json --require checks --message "Create a JSON object with a checks array listing three release checks."
 python courier.py --order-status $id
 ```
 
@@ -74,7 +124,7 @@ For example, given a tracked top-level file `limits.py` with `def allowed(n): re
 ```powershell
 $id = [guid]::NewGuid().ToString()
 $id
-python C:\tools\courier\courier.py --route team --from claude --kind work-order --execute $id --format code --repo . --target limits:allowed --cases cases.json --message "Accept zero and positive numbers. Reject negatives."
+python C:\tools\courier\courier.py --route team --send --full --from claude --kind work-order --execute $id --format code --repo . --target limits:allowed --cases cases.json --message "Accept zero and positive numbers. Reject negatives."
 ```
 
 The example assigns Codex to implement and Claude to review. Reverse the roles with `--from codex`. Use one plain top-level function with positional parameters, no decorators or annotations, and small JSON-compatible arguments. The supported subset includes local assignments, comparisons, conditionals, slices and selected string methods. No loops, imports or new dependencies. Supply up to 40 cases. At least one case must fail before editing.
@@ -95,10 +145,10 @@ The Windows writer-lock convention, paginated JSONL history and SQLite schemas a
 
 Use only trusted pairs you control. Use this tool for correspondence, planning, document production and trusted code changes. Claude runs with tools disabled. A temporary Codex worker uses a read-only sandbox. An already loaded Codex session retains its existing permissions. The no-tools instruction is not a security boundary. Never send secrets, credentials or untrusted work orders. Text may appear in local process arguments, output logs and both histories.
 
-Courier creates exclusive `~/.courier/<UUID>.lock` files for the pair. A failure before dispatch releases them. An uncertain delivery leaves them in place. Check the original ID in both histories and inspect pending work before removing only the affected locks. Never remove locks while a courier is running. There is no automatic retry, cross-machine deduplication or exactly-once guarantee.
+Courier creates exclusive `~/.courier/<UUID>.lock` files for the pair. Follow the attempt recovery rules above. Never remove locks while a courier is running. There is no automatic retry, cross-machine deduplication or exactly-once guarantee.
 
 ## Verification
 
-Run `python -B -m unittest -v` for offline tests. The Windows live checks covered an unloaded Codex receiver, an already loaded headless Codex session, idle interactive Claude, linked follow-up delivery and direct agent mode. Live checks used genuine sessions and were independent of the offline test suite. No session identifiers or private profiles are distributed.
+Run `python -B -m unittest -v` for offline tests. Prior v0.4.0 Windows live checks, before these local CLI changes, covered an unloaded Codex receiver, an already loaded headless Codex session, idle interactive Claude, linked follow-up delivery and direct agent mode. Live checks used genuine sessions and were independent of the offline test suite. No session identifiers or private profiles are distributed.
 
 MIT licensed. Independent project with no provider affiliation.

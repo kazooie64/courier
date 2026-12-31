@@ -1,5 +1,6 @@
 """Exchange messages and work orders between existing Claude Code and Codex sessions."""
 import argparse
+import dispatch_attempt
 import datetime
 import hashlib
 import json
@@ -67,6 +68,12 @@ def check_auth(claude, codex):
 
 
 delivery_started = False
+_active = None
+
+
+def attempt_id():
+    require(_active is not None and _active.data.get("claimed_at"), "Active dispatch attempt required")
+    return _active.id
 
 
 def ask(cli, session, prompt, allow_idle):
@@ -75,6 +82,8 @@ def ask(cli, session, prompt, allow_idle):
     require(state != "wrong-project", "Run in the Claude project directory or use --route")
     require(state == "unloaded" or (allow_idle and state == "idle"), "Claude session in use")
     global delivery_started
+    if _active:
+        _active.before_launch("claude", session, prompt)
     delivery_started = True
     result = json.loads(run(cli, "--resume", session, "-p", "--output-format", "json",
                             "--tools", "", "--safe-mode", "--restricted", "--strict-mcp-config",
@@ -103,6 +112,8 @@ def check_queue(target):
 def enqueue(cli, target, message):
     check_queue(target)
     global delivery_started
+    if _active:
+        _active.before_launch("codex", target, message)
     delivery_started = True
     result = run(cli, "queue", "--thread", target, "--message", message)
     match = re.search(r"Queued message ([\da-f-]{36}) for thread ([\da-f-]{36})", result.stdout)
@@ -246,6 +257,7 @@ def writer_state(path):
 def wait_history(history, offset, prompt, timeout=120):
     deadline = time.monotonic() + timeout
     turn = None
+    user_count = 0
     matched = False
     with history.open("rb") as stream:
         stream.seek(offset)
@@ -262,6 +274,7 @@ def wait_history(history, offset, prompt, timeout=120):
             if entry.get("type") == "event_msg":
                 if kind == "task_started":
                     require(not matched, "Turn interrupted")
+                    user_count = 0
                     trigger = (payload.get("turn_attribution") or {}).get("turn_trigger")
                     turn = payload.get("turn_id") if trigger == "queue" else None
                 elif kind in ("task_complete", "turn_aborted"):
@@ -273,10 +286,12 @@ def wait_history(history, offset, prompt, timeout=120):
                     turn = None
             elif (turn and entry.get("type") == "response_item" and kind == "message"
                   and payload.get("role") == "user"):
-                texts = [part.get("text") for part in payload.get("content", [])
-                         if part.get("type") == "input_text"]
-                if prompt in texts:
-                    require(not matched and len(texts) == 1, "Unexpected batched message")
+                user_count += 1
+                require(not matched, "Unexpected batched message")
+                parts = payload.get("content") or []
+                if any(isinstance(part, dict) and part.get("type") == "input_text"
+                       and part.get("text") == prompt for part in parts):
+                    require(user_count == 1 and len(parts) == 1, "Unexpected batched message")
                     matched = True
     raise Stop("Queued delivery unconfirmed. Do not resend")
 
@@ -391,6 +406,7 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
             "Code orders require the isolated runner")
     require(order is None or kind == "work-order", "Only work orders may execute")
     require(body.strip() and len(body) <= 4000 and "\x00" not in body, "Use 1-4000 text characters")
+    mid = attempt_id()
     claude, codex = binary("claude"), binary("codex")
     check_auth(claude, codex)
     receiver = "codex" if origin == "claude" else "claude"
@@ -401,7 +417,6 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
         state = claude_state(claude, source)
         require(state != "wrong-project", "Run in the Claude project directory or use --route")
         require(state in ("idle", "unloaded"), "Claude is unavailable or busy")
-    mid = secrets.token_hex(12)
     packet = dict(id=mid, kind=kind, sender=origin, recipient=receiver,
                   reply_to=reply_to, body=body)
     if order:
@@ -417,8 +432,8 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
         else:
             answer = ask(claude, source, prompt, True)
             require(expected(answer), "Unlinked Claude reply")
-        if job:
-            delivery_started = False
+        if job and provider == origin and answer.startswith("REVIEW ") and _active:
+            _active.reply(mid, answer)
         return answer
 
     rules = ("Courier text exchange. No tools, file changes, commands, external actions or forwarding. "
@@ -448,6 +463,8 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
                        "and your substantive response (maximum 4000 characters).\n" + data,
                        lambda a: a.startswith(prefix) and 0 < len(a[len(prefix):].strip()) <= 4000)
     answer = response[len(prefix):].strip()
+    if _active:
+        _active.reply(mid, response)
     if order:
         digest = order.save(answer)
         answer = json.dumps(dict(order_id=order.id, sha256=digest, status="saved",
@@ -461,14 +478,16 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
                 lambda a: a == receipt)
     if order:
         order.update("confirmed", return_route="stdout" if direct else origin)
-    log("confirmed", id=mid, return_route="stdout" if direct else origin)
+    if not _active:
+        log("confirmed", id=mid, return_route="stdout" if direct else origin)
 
 
 def probe(source, target, allow_idle):
+    mid = attempt_id()
     claude, codex = binary("claude"), binary("codex")
     check_auth(claude, codex)
     check_queue(target)
-    nonce = secrets.token_hex(6).upper()
+    nonce = mid[:12].upper()
     log("begin", nonce=nonce)
     ping = ask(claude, source, f"Authorized synthetic courier check {nonce}. Originate a ping. "
                f"Output exactly PING {nonce}- followed by eight uppercase hexadecimal digits "
@@ -479,11 +498,14 @@ def probe(source, target, allow_idle):
     message = (f"{ping} | Authorized synthetic courier check from Claude. "
                f"Reply exactly ACK {marker} in your final answer. No tools, changes or outbound messages.")
     ack = codex_turn(codex, target, message, lambda a: a == f"ACK {marker}")
+    if _active:
+        _active.reply(mid, ack)
     log("acknowledged", reply=ack)
     receipt = ask(claude, source, f"Codex returned {ack} for your ping. "
                   f"Reply exactly RECEIVED {marker}. No other action.", allow_idle)
     require(receipt == f"RECEIVED {marker}", "Claude receipt mismatch")
-    log("confirmed", receipt=receipt)
+    if not _active:
+        log("confirmed", receipt=receipt)
 
 
 def valid_route_name(name):
@@ -497,7 +519,13 @@ def valid_route_name(name):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    global _active
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--preview", action="store_true", help="Describe scope offline")
+    parser.add_argument("--send", action="store_true", help="Send one exchange immediately after preflight")
+    parser.add_argument("--attempt-status", help="Read local metadata for a 24-hex attempt ID")
+    parser.add_argument("--probe", action="store_true", help="Explicit synthetic three-turn probe")
+    parser.add_argument("--full", action="store_true", help="Register, answer and confirm")
     parser.add_argument("--claude", type=UUID)
     parser.add_argument("--codex", type=UUID)
     parser.add_argument("--route", help="Private named route under ~/.courier/routes")
@@ -512,8 +540,6 @@ def main():
     inputs.add_argument("--message", help="Plain text to send")
     inputs.add_argument("--file", type=Path, help="UTF-8 text file to send")
     inputs.add_argument("--stdin", action="store_true", help="Read text on stdin")
-    parser.add_argument("--unloaded", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--allow-idle", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--execute", type=UUID, help="Execute one work order with this stable UUID")
     parser.add_argument("--format", choices=["md", "txt", "json", "code"], help="Result format")
     parser.add_argument("--require", action="append", default=[], help="Required text or JSON key")
@@ -521,7 +547,35 @@ def main():
     parser.add_argument("--repo", type=Path, help="Trusted Git repository for a code order")
     parser.add_argument("--target", help="Python module:function")
     parser.add_argument("--cases", type=Path, help="Caller-owned JSON acceptance cases")
+    seen = set()
+    for value in sys.argv[1:]:
+        flag = value.partition("=")[0]
+        if flag.startswith("--") and flag != "--require":
+            if flag in seen:
+                parser.error("Duplicate option " + flag)
+            seen.add(flag)
     args = parser.parse_args()
+    directory = Path.home() / ".courier"
+    if args.attempt_status is not None:
+        if len(sys.argv) != 3 or not re.fullmatch("[a-f0-9]{24}", args.attempt_status):
+            parser.error("Use --attempt-status ID alone")
+        log("attempt_status", **dispatch_attempt.inspect(directory, args.attempt_status))
+        return
+    if args.order_status and len(sys.argv) != 3:
+        parser.error("Use --order-status ID alone")
+    if not args.order_status and sum((args.status, args.preview, args.send)) != 1:
+        parser.error("Select --status, --preview or --send")
+    if not (args.status or args.order_status):
+        if sum((args.direct, args.full, args.probe)) != 1 or args.probe == bool(args.origin):
+            parser.error("Use --probe alone or --from with exactly one of --direct and --full")
+    elif args.direct or args.full or args.probe:
+        parser.error("Status cannot include delivery modes")
+    if args.route is not None and not valid_route_name(args.route):
+        parser.error("Invalid route name")
+    if args.file:
+        args.file = args.file.absolute()
+    if args.cases:
+        args.cases = args.cases.absolute()
     job = None
     if args.format == "code":
         if not (args.repo and args.target and args.cases and args.execute) or args.direct or args.require:
@@ -552,64 +606,93 @@ def main():
             parser.error("Provide 1-4000 characters via --message, --file or --stdin")
     elif body is not None or args.direct or args.reply_to or args.kind != "message":
         parser.error("Specify --from claude or --from codex")
-    directory = Path.home() / ".courier"
+    project = Path.cwd()
+    route_hash = None
     if args.route:
         if args.claude or args.codex or not valid_route_name(args.route):
             parser.error("Use a route name alone or both session IDs")
-        config = json.loads((directory / "routes" / (args.route + ".json")).read_text(encoding="utf-8-sig"))
+        route_path = directory / "routes" / (args.route + ".json")
+        raw = route_path.read_bytes()
+        route_hash = hashlib.sha256(raw).hexdigest()
+        config = json.loads(raw.decode("utf-8-sig"))
         args.claude, args.codex = UUID(config["claude"]), UUID(config["codex"])
         project = Path(config["project"])
         require(project.is_absolute() and project.is_dir(), "Unknown Claude working directory")
-        os.chdir(project)
+        project = project.resolve()
     if not args.claude or not args.codex:
         parser.error("Supply --route or both --claude and --codex")
     if args.status:
         if args.origin:
             parser.error("Cannot send with --status")
+        os.chdir(project)
         log("status", claude=claude_state(binary("claude"), str(args.claude)),
             codex=codex_state(str(args.codex))[0],
             locked=any((directory / (str(i) + ".lock")).exists() for i in (args.claude, args.codex)))
         return
+    summary = dispatch_attempt.scope(args, body, project, route_hash, job)
+    if args.preview:
+        log("preview", **summary)
+        return
+
+    def recheck():
+        if args.route:
+            require(route_path.read_bytes() == raw and Path(config["project"]).resolve() == project,
+                    "Route changed")
+        if args.file:
+            with args.file.open(encoding="utf-8-sig") as f:
+                require(f.read(4001) == body, "Payload changed")
+        if job:
+            require(json.loads(args.cases.read_text(encoding="utf-8-sig")) == job.cases,
+                    "Acceptance cases changed")
+        require(Path.cwd() == project and all(p.read_text() == attempt.id for p in held),
+                "Project or lock changed")
+
     directory.mkdir(mode=0o700, exist_ok=True)
     held = []
-    try:
-        for session in sorted({args.codex, args.claude}):
-            lock = directory / (str(session) + ".lock")
-            lock.touch(exist_ok=False)
-            held.append(lock)
-    except FileExistsError:
-        for lock in held:
-            lock.unlink()
-        raise Stop("Session locked. Check prior delivery before removing its lock")
+    attempt = dispatch_attempt.Attempt(directory, summary, recheck)
+    log("attempt", id=attempt.id, **summary)
     global delivery_started
     delivery_started = False
     try:
+        os.chdir(project)
+        for session in sorted({args.codex, args.claude}):
+            lock = directory / (str(session) + ".lock")
+            try:
+                with lock.open("x") as f:
+                    f.write(attempt.id)
+                held.append(lock)
+            except FileExistsError:
+                raise Stop("Session locked. Inspect the original attempt")
+        attempt.claim()
+        _active = attempt
         if args.origin:
             exchange(str(args.claude), str(args.codex), args.origin, args.kind, body,
                      args.reply_to, args.direct, order, job)
         else:
             probe(str(args.claude), str(args.codex), True)
+        attempt.finish()
+        log("confirmed", id=attempt.id, return_route=summary["reply_destination"])
     except BaseException as error:
-        if job and order.record.get("state") in {"baseline", "implementing", "testing", "reviewing", "rejected"}:
-            if order.record["state"] != "rejected":
-                order.update("failed", phase=order.record["state"],
-                             reason=str(error) if isinstance(error, (Stop, CodeError)) else type(error).__name__)
-        if not delivery_started:
-            for lock in held:
-                lock.unlink()
+        if job and order.record.get("state") in {"baseline", "implementing", "testing", "reviewing"}:
+            order.update("failed", phase=order.record["state"], reason=type(error).__name__)
         if order and order.record.get("state") in {"reserved", "dispatching"}:
-            order.update("unconfirmed" if delivery_started else "not_sent",
-                         reason=str(error) if isinstance(error, (CodeError, Stop)) else type(error).__name__)
-        if delivery_started:
-            log("check_before_retry", reason="Delivery may have started. Locks retained")
+            order.update("unconfirmed" if delivery_started else "not_sent", reason=type(error).__name__)
+        if delivery_started and attempt.data["state"] == "not_sent":
+            attempt.update("uncertain")
+        log("attempt_stopped", id=attempt.id, state=attempt.data["state"])
         raise
-    for lock in held:
-        lock.unlink()
+    finally:
+        _active = None
+        if attempt.data["state"] in ("not_sent", "confirmed") and not (
+                delivery_started and attempt.data["state"] != "confirmed"):
+            for lock in held:
+                if lock.exists() and lock.read_text() == attempt.id:
+                    lock.unlink()
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        log("stopped", reason=str(error) if isinstance(error, (CodeError, Stop)) else type(error).__name__)
+        log("stopped", reason=str(error) if isinstance(error, (CodeError, Stop, dispatch_attempt.Halt)) else type(error).__name__)
         sys.exit(1)
