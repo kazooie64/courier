@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 from uuid import UUID
 
-from chat_selection import Selection, ensure, folder, metadata, private_root, project_path
+from chat_selection import Selection, absolute_path, ensure, folder, metadata, private_root, project_path
 from dispatch_attempt import Halt, digest
 
 
@@ -28,11 +28,12 @@ def stamp(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def claude_title(path, cache):
+def claude_title(path, cache, requested):
     # Read one record at a time. Never print or retain other conversations.
     before = stamp(path)
-    if path in cache and cache[path][0] == before:
-        return cache[path][1:]
+    key = path, requested
+    if key in cache and cache[key][0] == before:
+        return cache[key][1:]
     title = cwd = None
     with path.open("rb") as stream:
         for line in stream:
@@ -43,13 +44,19 @@ def claude_title(path, cache):
             ensure(isinstance(row, dict), "Incomplete Claude metadata")
             kind = row.get("type")
             if kind in ("custom-title", "agent-name"):
-                title = row.get("customTitle" if kind == "custom-title" else "agentName")
-                ensure(row.get("sessionId") == path.stem and isinstance(title, str),
-                       "Invalid Claude title metadata. Narrow with --project")
+                label = row.get("customTitle" if kind == "custom-title" else "agentName")
+                ensure(isinstance(label, str), "Invalid Claude title metadata. Narrow with --project")
+                if row.get("sessionId") != path.stem:
+                    # Foreign records cannot assign or replace this file's title.
+                    # A matching foreign label makes discovery inconclusive. The
+                    # selected transcript also goes through strict metadata().
+                    ensure(label != requested, "Conflicting Claude title identity. Narrow with --project")
+                    continue
+                title = label
             if cwd is None and kind in ("user", "assistant"):
                 cwd = row.get("cwd")
     ensure(stamp(path) == before, "Claude inventory changed during lookup")
-    cache[path] = before, title, cwd
+    cache[key] = before, title, cwd
     return title, cwd
 
 
@@ -69,11 +76,11 @@ def claude_match(title, project, cache):
                 session = str(UUID(path.stem))
             except ValueError:
                 continue  # e.g. agent-*.jsonl
-            name, cwd = claude_title(path, cache)
+            name, cwd = claude_title(path, cache, title)
             if name != title:
                 continue
             ensure(session == path.stem and isinstance(cwd, str), "Incomplete matching session")
-            origin = project_path(Path(cwd))
+            origin = project_path(cwd)
             ensure(folder(origin) == directory, "Claude session project mismatch")
             if project and project != origin:
                 continue
@@ -114,7 +121,7 @@ def codex_history(path, session, origin, previous):
                 payload = row.get("payload")
                 ensure(isinstance(payload, dict) and payload.get("id") == session
                        and isinstance(payload.get("cwd"), str)
-                       and project_path(Path(payload["cwd"])) == origin,
+                       and project_path(payload["cwd"]) == origin,
                        "Codex session metadata does not match the selected ID and project")
                 found = True
             ensure(found, "Missing initial Codex session metadata")
@@ -133,14 +140,14 @@ def codex_match(title, project, previous=None):
                           "WHERE archived=0 AND name COLLATE BINARY=?", (title,)).fetchall()
     matches = []
     for session, cwd, raw, mode in rows:
-        ensure(isinstance(cwd, str) and Path(cwd).is_absolute(), "Missing Codex project")
-        if project and Path(cwd) != project:
+        cwd = absolute_path(cwd)
+        if project and cwd != project:
             continue
-        matches.append((session, project_path(Path(cwd)), raw, mode))
+        matches.append((session, project_path(cwd), raw, mode))
     session, origin, raw, mode = single(matches)
     ensure(isinstance(session, str) and str(UUID(session)) == session and mode == "paginated"
            and isinstance(raw, str), "Codex receiver needs a supported local history")
-    path = plain(Path(raw.removeprefix("\\\\?\\")))
+    path = plain(absolute_path(raw))
     ensure(path.is_absolute() and path.is_relative_to(root / "sessions")
            and path.name.endswith(session + ".jsonl"), "Unexpected Codex history path")
     return origin, path, codex_history(path, session, origin, previous)
@@ -161,7 +168,7 @@ class Destination(Selection):
     def lookup(self):
         try:
             private_root()
-            project = project_path(self.args.project) if self.args.project else None
+            project = project_path(self.args.project) if self.args.project is not None else None
             if self.args.to == "claude":
                 return claude_match(self.args.title, project, self.cache)
             return codex_match(self.args.title, project, getattr(self, "record", None))

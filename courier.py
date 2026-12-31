@@ -237,7 +237,7 @@ def claude_state(cli, session):
         return "busy"
     agent = matches[0]
     if agent.get("status") == "idle" and agent.get("kind") == "interactive":
-        if not Path(agent["cwd"]).samefile(Path.cwd()):
+        if not chat_selection.absolute_path(agent["cwd"]).samefile(Path.cwd()):
             return "wrong-project"
         return "idle"
     return "busy"
@@ -254,7 +254,7 @@ def codex_state(target):
     finally:
         db.close()
     require(row and row[1] == "paginated", "Unknown, archived or unsupported Codex session")
-    history = Path(row[0].removeprefix("\\\\?\\")).resolve(strict=True)
+    history = chat_selection.absolute_path(row[0]).resolve(strict=True)
     require(history.is_relative_to((root / "sessions").resolve())
             and history.name.endswith(target + ".jsonl"), "Unexpected history path")
     return writer_state(locks / (target + ".lock")), history
@@ -586,7 +586,7 @@ def main():
     parser.add_argument("--attempt-status", help="Read local metadata for a 24-hex attempt ID")
     parser.add_argument("--probe", action="store_true", help="Explicit synthetic three-turn probe")
     parser.add_argument("--full", action="store_true", help="Register, answer and confirm")
-    parser.add_argument("--project", type=Path, help="Absolute Claude project for explicit direct selection")
+    parser.add_argument("--project", help="Absolute recipient project for direct selection")
     parser.add_argument("--list-claude", action="store_true", help="List local session IDs and custom titles")
     parser.add_argument("--current-codex", action="store_true", help="Check Codex metadata access and return to the caller")
     parser.add_argument("--claude-title", help="Unique custom title in the selected project")
@@ -719,9 +719,7 @@ def main():
         route_hash = hashlib.sha256(raw).hexdigest()
         config = json.loads(raw.decode("utf-8-sig"))
         args.claude, args.codex = UUID(config["claude"]), UUID(config["codex"])
-        project = Path(config["project"])
-        require(project.is_absolute() and project.is_dir(), "Unknown Claude working directory")
-        project = project.resolve()
+        project = chat_selection.project_path(config["project"])
     if not named and (not args.claude or (not selection and not args.codex)):
         parser.error("Supply --route or both --claude and --codex")
     if args.status:
@@ -757,7 +755,7 @@ def main():
             require(codex_state(selection.session) == (attempt.receiver_state, selection.path),
                     "Codex receiver changed before launch")
         if args.route:
-            require(route_path.read_bytes() == raw and Path(config["project"]).resolve() == project,
+            require(route_path.read_bytes() == raw and chat_selection.project_path(config["project"]) == project,
                     "Route changed")
         if args.file:
             with args.file.open(encoding="utf-8-sig") as f:
@@ -765,7 +763,7 @@ def main():
         if job:
             require(json.loads(args.cases.read_text(encoding="utf-8-sig")) == job.cases,
                     "Acceptance cases changed")
-        require(Path.cwd() == project and all(p.read_text() == attempt.id for p in held),
+        require(chat_selection.absolute_path(Path.cwd()) == project and all(p.read_text() == attempt.id for p in held),
                 "Project or lock changed")
 
     directory.mkdir(mode=0o700, exist_ok=True)

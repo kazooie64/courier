@@ -14,9 +14,41 @@ def ensure(condition, reason):
         raise Halt(reason)
 
 
+def absolute_path(value):
+    """Accept normal and extended drive/UNC paths, never arbitrary device names."""
+    ensure(isinstance(value, (str, Path)), "Expected an absolute filesystem path")
+    if os.name != "nt":
+        path = Path(value)
+        ensure(path.is_absolute(), "Use an absolute filesystem path")
+        return path
+    raw = str(value).replace("/", "\\")
+    if raw.startswith("\\\\?\\"):
+        tail = raw[4:]
+        if tail[:4].upper() == "UNC\\":
+            raw = "\\\\" + tail[4:]
+        else:
+            ensure(re.match(r"^[A-Za-z]:\\", tail), "Unsupported Windows namespace")
+            raw = tail
+    if raw.startswith("\\\\"):
+        parts = raw[2:].split("\\")
+        ensure(len(parts) >= 2 and parts[0] and parts[1]
+               and parts[1].lower() not in ("pipe", "mailslot"), "Invalid UNC path")
+    else:
+        ensure(re.match(r"^[A-Za-z]:\\", raw), "Use an absolute Windows drive or UNC path")
+        parts = raw[3:].split("\\")
+    # Stripping the extended prefix must not silently change filename semantics.
+    ensure(all(not part.endswith((" ", ".")) and ":" not in part
+               and not os.path.isreserved(part) for part in parts if part),
+           "Unsafe or ambiguous Windows path component")
+    path = Path(raw)
+    ensure(path.is_absolute(), "Use an absolute filesystem path")
+    return path
+
+
 def project_path(value):
-    ensure(value.is_absolute() and value.is_dir(), "Use an accessible absolute project path")
-    return value.resolve(strict=True)
+    path = absolute_path(value)
+    ensure(path.is_dir(), "Use an accessible absolute project path")
+    return absolute_path(path.resolve(strict=True))
 
 
 def private_root():
@@ -57,7 +89,7 @@ def rows(data):
 
 def matches(row, project, session):
     return (row.get("sessionId") == session and not row.get("isSidechain")
-            and isinstance(row.get("cwd"), str) and Path(row["cwd"]) == project)
+            and isinstance(row.get("cwd"), str) and absolute_path(row["cwd"]) == project)
 
 
 def metadata(path, project):
@@ -70,7 +102,7 @@ def metadata(path, project):
             # Claude can change directories during a session. Pin its origin and
             # latest location, while checking every historical session identity.
             ensure(row.get("sessionId") == session and not row.get("isSidechain")
-                   and isinstance(row.get("cwd"), str) and Path(row["cwd"]).is_absolute()
+                   and isinstance(row.get("cwd"), str) and absolute_path(row["cwd"]).is_absolute()
                    and (last is not None or matches(row, project, session)),
                    "Session identity or project mismatch")
             last = row
@@ -125,7 +157,7 @@ def read_metadata(send, get, target):
 
 def verify_metadata(thread, hint, cwd):
     ensure(isinstance(thread, dict) and thread.get("id") == hint
-           and thread.get("cwd") and project_path(Path(thread["cwd"])) == cwd
+           and thread.get("cwd") and project_path(thread["cwd"]) == cwd
            and not thread.get("archived") and not thread.get("turns"),
            "Codex metadata or project mismatch")
 
@@ -134,7 +166,7 @@ class Selection:
     def __init__(self, args):
         self.args = args
         self.hint = thread_hint()
-        self.cwd = Path.cwd().resolve()
+        self.cwd = project_path(Path.cwd())
         self.project = project_path(args.project)
         self.new = args.new_claude is not None
         self.record = self.resolve()

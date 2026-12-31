@@ -335,3 +335,90 @@ class Titles(unittest.TestCase):
         self.assertNotIn("confirmation", state)
         self.assertEqual((self.dir / (self.sid + ".lock")).read_text(), key)
         self.run.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "Windows path comparison")
+    def test_extended_index_and_plain_header(self):
+        self.path = self.codex()
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE threads SET cwd=?,rollout_path=?",
+                       ("\\\\?\\" + str(self.proj), "\\\\?\\" + str(self.path)))
+            db.commit()
+        for project in (str(self.proj), "\\\\?\\" + str(self.proj)):
+            result = self.invoke("codex", "--project", project, mode="--preview")
+            self.assertEqual(result[0]["project"], str(self.proj))
+        self.success("codex")
+
+    @unittest.skipUnless(os.name == "nt", "Windows path comparison")
+    def test_extended_header_and_plain_index(self):
+        self.path = self.codex()
+        self.path.write_text(json.dumps(dict(type="session_meta", payload=dict(
+            id=self.sid, cwd="\\\\?\\" + str(self.proj)))) + "\n")
+        self.success("codex")
+
+    @unittest.skipUnless(os.name == "nt", "Windows path comparison")
+    def test_extended_claude_project_and_receipt(self):
+        self.path = self.claude()
+        original = self.path.read_text().splitlines()
+        row = json.loads(original[1])
+        row["cwd"] = "\\\\?\\" + str(self.proj)
+        self.path.write_text(original[0] + "\n" + json.dumps(row) + "\n")
+        original_append = self.append
+        def append(path, entry):
+            entry["cwd"] = row["cwd"]
+            original_append(path, entry)
+        self.append = append
+        self.assertEqual(self.invoke("claude", "--project", row["cwd"])[-1]["event"], "confirmed")
+
+    @unittest.skipUnless(os.name == "nt", "Windows path comparison")
+    def test_windows_namespace_rules(self):
+        # Pure spelling checks. Never contact a file server.
+        self.assertEqual(cs.absolute_path(r"\\?\UNC\example\share\Project"),
+                         Path(r"\\example\share\Project"))
+        self.assertEqual(cs.absolute_path(r"\\?\c:\Project"), Path("C:/Project"))
+        for value in (r".\Project", r"C:relative", r"\Project", r"\\.\C:\Project",
+                      r"\\?\GLOBALROOT\Device\Disk", r"\\?\Volume{abc}\Project",
+                      r"\\?\UNC\host", r"\\?\UNC\.\share", r"\\?\C:\foo\..\Project",
+                      r"\\?\C:\Project.", r"\\?\C:\A:stream", r"\\server\pipe\name"):
+            with self.subTest(value=value), self.assertRaises(Halt):
+                cs.absolute_path(value)
+
+    def foreign_title(self, title):
+        return dict(type="custom-title", sessionId=str(uuid4()), customTitle=title)
+
+    def test_foreign_title_in_unrelated_session(self):
+        self.path = self.claude()
+        other = self.claude(self.alt, str(uuid4()))
+        other.write_text(other.read_text().replace(json.dumps(self.title), '"other"'))
+        self.append(other, self.foreign_title("foreign"))
+        self.success("claude")
+
+    def test_foreign_matching_title_blocks(self):
+        self.path = self.claude()
+        other = self.claude(self.alt, str(uuid4()))
+        other.write_text(other.read_text().replace(json.dumps(self.title), '"other"'))
+        self.append(other, self.foreign_title(self.title))
+        with self.assertRaises(Halt):
+            self.invoke("claude")
+        self.run.assert_not_called()
+
+    def test_foreign_conflict_on_target_blocks(self):
+        self.path = self.claude()
+        self.append(self.path, self.foreign_title("different"))
+        with self.assertRaises(Halt):
+            self.invoke("claude")
+        self.run.assert_not_called()
+
+    def test_empty_project_never_expands_to_all_projects(self):
+        self.path = self.codex()
+        with self.assertRaises(Halt):
+            self.invoke("codex", "--project", "")
+        self.run.assert_not_called()
+
+    def test_foreign_matching_title_appears_during_preflight(self):
+        self.path = self.claude()
+        other = self.claude(self.alt, str(uuid4()))
+        other.write_text(other.read_text().replace(json.dumps(self.title), '"other"'))
+        self.auth.side_effect = lambda *_: self.append(other, self.foreign_title(self.title))
+        with self.assertRaises(Halt):
+            self.invoke("claude")
+        self.run.assert_not_called()
