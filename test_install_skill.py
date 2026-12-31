@@ -75,6 +75,15 @@ class InstallTests(unittest.TestCase):
                                   "--preview"], env=env, cwd=cwd, capture_output=True, timeout=15)
             self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
             scope = json.loads(run.stdout)
+            if host == "codex":
+                env["CODEX_THREAD_ID"] = sessions["codex"]
+                run = subprocess.run([sys.executable, "-E", "-s", "-B", str(script),
+                                      "--to", "claude", "--title", title, "--message", "hello",
+                                      "--async", "--preview"], cwd=project, env=env,
+                                     capture_output=True, timeout=15)
+                self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+                self.assertEqual(json.loads(run.stdout)["return_id"], sessions["codex"])
+                del env["CODEX_THREAD_ID"]
             self.assertEqual(scope["endpoints"], {recipient: sessions[recipient]})
             self.assertEqual(scope["turns"], {host: 0, recipient: 1})
         self.assertFalse((self.home / ".courier").exists())

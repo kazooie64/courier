@@ -52,7 +52,13 @@ def scope(args, body, project, route_hash, job):
 
 def _read_attempt(path):
     try:
-        return json.loads((path / "status.json").read_text(encoding="utf8"))
+        for retry in range(6):
+            try:
+                return json.loads((path / "status.json").read_text(encoding="utf8"))
+            except PermissionError:
+                if retry == 5:
+                    raise
+                time.sleep(0.02 * (retry + 1))
     except FileNotFoundError:
         # Initialization may stop before the first atomic status write.
         # A launch always requires the durable claim marker. Only an
@@ -68,7 +74,10 @@ def _read_attempt(path):
 
 def inspect(directory, key):
     data = _read_attempt(directory / "attempts" / key)
-    return {k: data[k] for k in ("id", "state", "updated_at", "scope_hash", "expires",
+    if "return_id" in data:
+        data["retrieved"] = (directory / "attempts" / key / "retrieved").is_file()
+    return {k: data[k] for k in ("worker", "worker_error", "return_id", "return_state",
+                                "return_queue_id", "retrieved", "id", "state", "updated_at", "scope_hash", "expires",
                                 "claimed_at", "stopped_before_launch", "started", "reply_to", "reply_hash",
                                 "sender", "sender_provider", "reply_destination",
                                 "confirmation", "delivery", "queue_id", "receipt_id", "initialization_incomplete") if k in data}
@@ -101,7 +110,16 @@ class Attempt:
             json.dump(data, f)
             f.flush()
             os.fsync(f.fileno())
-        temp.replace(self.path / "status.json")
+        # Windows readers can briefly prevent replacing the journal. Retry only
+        # this atomic local rename, never the associated provider operation.
+        for retry in range(6):
+            try:
+                temp.replace(self.path / "status.json")
+                break
+            except PermissionError:
+                if retry == 5:
+                    raise
+                time.sleep(0.02 * (retry + 1))
         self.data = data
 
     def check(self):

@@ -5,7 +5,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 HOSTS = {"codex": ".agents", "claude": ".claude"}
-RUNTIME = ("courier.py", "dispatch_attempt.py", "chat_selection.py", "title_selection.py", "code_order.py")
+RUNTIME = ("courier.py", "async_delivery.py", "dispatch_attempt.py", "chat_selection.py", "title_selection.py", "code_order.py")
 
 
 def package(root):

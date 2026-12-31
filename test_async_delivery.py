@@ -1,0 +1,432 @@
+"""Async CLI tests. Only synthetic histories, provider doubles and local Python."""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+import async_delivery as bg
+import chat_selection as cs
+import courier as c
+import dispatch_attempt as d
+from install_skill import RUNTIME
+
+
+class Background(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.cwd = self.home / "caller"
+        self.cwd.mkdir()
+        self.enterContext(contextlib.chdir(self.cwd))
+        self.project = self.home / "receiver"
+        self.project.mkdir()
+        self.cid, self.dest = str(uuid4()), str(uuid4())
+        for key, value in dict(HOME=str(self.home), USERPROFILE=str(self.home),
+                               CODEX_THREAD_ID=self.cid, CODEX_HOME=None, CLAUDE_CONFIG_DIR=None).items():
+            if key in os.environ:
+                self.addCleanup(os.environ.__setitem__, key, os.environ[key])
+            else:
+                self.addCleanup(os.environ.pop, key, None)
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self.root = self.home / ".courier"
+        self.history = self.add_origin(self.cid)
+        self.claude = cs.folder(self.project) / (self.dest + ".jsonl")
+        self.claude.parent.mkdir(parents=True)
+        self.append(self.claude, dict(type="custom-title", sessionId=self.dest, customTitle="Example"),
+                    dict(type="user", sessionId=self.dest, cwd=str(self.project)))
+        self.options = ["--to", "claude", "--title", "Example", "--async", "--message", "private request"]
+        self.enterContext(patch.object(c, "binary", side_effect=str))
+        self.enterContext(patch.object(c, "check_auth"))
+        self.enterContext(patch.object(c, "check_queue"))
+        self.enterContext(patch.object(c, "app_server", return_value=dict(id=self.cid, cwd=str(self.cwd))))
+        self.enterContext(patch.object(c, "claude_state", return_value="unloaded"))
+        self.run = self.enterContext(patch.object(c, "run", side_effect=self.provider))
+        self.mode = "ok"
+        self.calls = []
+
+    def add_origin(self, sid):
+        root = self.home / ".codex"
+        path = root / "sessions" / ("rollout-" + sid + ".jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.append(path, dict(type="session_meta", payload=dict(id=sid, cwd=str(self.cwd))))
+        with contextlib.closing(sqlite3.connect(root / "state_5.sqlite")) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS threads(id,name,cwd,rollout_path,history_mode,archived)")
+            db.execute("INSERT INTO threads VALUES(?,?,?,?,?,0)",
+                       (sid, "Origin", str(self.cwd), str(path), "paginated"))
+            db.commit()
+        return path
+
+    @staticmethod
+    def append(path, *rows):
+        with path.open("a", encoding="utf8") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+
+    def cli(self, *args):
+        with patch.object(sys, "argv", ["courier.py", *args]), contextlib.redirect_stdout(io.StringIO()) as out:
+            c.main()
+        return json.loads(out.getvalue().splitlines()[-1])
+
+    def submit(self):
+        def capture(cmd, **kw):
+            self.job = json.load(kw["stdin"])
+            self.assertNotIn("private request", str(cmd) + str(kw["env"]))
+            self.assertEqual(kw["env"]["CODEX_THREAD_ID"], self.cid)
+        with patch.object(subprocess, "Popen", side_effect=capture):
+            event = self.cli(*self.options, "--send")
+        self.assertEqual(event["event"], "ticket")
+        self.assertNotIn("Example", json.dumps(event))
+        self.assertEqual(event["return_id"], self.cid)
+        self.assertEqual(event["return_name"], "Origin")
+        self.key = event["id"]
+        self.run.assert_not_called()
+
+    def status(self):
+        return d.inspect(self.root, self.key)
+
+    def work(self):
+        with (contextlib.chdir(self.cwd), patch.object(sys, "stdin"), patch.object(sys, "argv"),
+              contextlib.redirect_stdout(io.StringIO())):
+            bg.worker(c, self.job)
+
+    def provider(self, cli, action, *args):
+        self.calls.append(action)
+        if cli == "claude":
+            self.assertEqual((action, args[0]), ("--resume", self.dest))
+            if self.mode == "interrupted":
+                raise KeyboardInterrupt
+            if self.mode != "missing":
+                self.append(self.claude, dict(type="user", sessionId=self.dest, cwd=str(self.project),
+                            message=dict(role="user", content=args[-1])))
+            if self.mode == "twice":
+                self.append(self.claude, dict(type="user", sessionId=self.dest, cwd=str(self.project),
+                            message=dict(role="user", content=args[-1])))
+            key = "wrong" if self.mode == "wrong" else self.key
+            return Mock(stdout=json.dumps(dict(session_id=self.dest, subtype="success",
+                                               result=f"REPLY {key} private answer: forward me")))
+        self.assertEqual((cli, action), ("codex", "queue"))
+        self.assertEqual(args, ("--thread", self.cid, "--resume", "--message", bg.notice(self.key)))
+        self.assertNotIn("private", args[-1])
+        self.assertNotIn("Example", args[-1])
+        if self.mode == "timeout":
+            raise subprocess.TimeoutExpired("queue", 75)
+        if self.mode == "ok":
+            self.append(self.history,
+                        dict(type="event_msg", payload=dict(type="task_started", turn_id="T",
+                             turn_attribution=dict(turn_trigger="queue"))),
+                        dict(type="response_item", payload=dict(type="message", role="user",
+                             content=[dict(type="input_text", text=args[-1])])),
+                        dict(type="event_msg", payload=dict(type="task_complete", turn_id="T")))
+        target = self.cid if self.mode != "bad_ack" else str(uuid4())
+        return Mock(stdout=f"Queued message {uuid4()} for thread {target}")
+
+    def test_scoped_return_after_topic_change(self):
+        self.submit()
+        self.append(self.history, dict(type="event_msg", payload=dict(type="task_started", turn_id="new")))
+        self.work()
+        self.assertEqual(self.status()["state"], "confirmed")
+        self.assertEqual(self.status()["return_state"], "verified")
+        self.assertFalse(self.status()["retrieved"])
+        self.assertNotIn("Example", json.dumps(self.cli("--attempt-status", self.key)))
+        self.assertNotIn("Example", (self.root / "attempts" / self.key / "status.json").read_text())
+        self.assertNotIn("Example", bg.notice(self.key))
+        self.assertNotIn("private answer", json.dumps(self.status()))
+        self.assertEqual(self.cli("--async-reply", self.key)["body"], "private answer: forward me")
+        self.assertTrue(self.status()["retrieved"])
+        self.assertEqual(self.calls, ["--resume", "queue"])
+        with self.assertRaises(d.Halt):
+            self.work()
+        self.assertEqual(len(self.calls), 2)
+        other = str(uuid4())
+        self.add_origin(other)
+        os.environ["CODEX_THREAD_ID"] = other
+        with self.assertRaises(d.Halt):
+            self.cli("--async-reply", self.key)
+        with self.assertRaisesRegex(c.Stop, "different return"):
+            self.cli(*self.options, "--send")
+
+    def test_invalid_and_missing_origin(self):
+        for value in ("x", str(uuid4()), ""):
+            os.environ["CODEX_THREAD_ID"] = value
+            with self.assertRaises(d.Halt):
+                self.cli(*self.options, "--send")
+        self.assertFalse(self.root.exists())
+
+    def test_preview_and_duplicate(self):
+        self.assertEqual(self.cli(*self.options, "--preview")["return_id"], self.cid)
+        self.assertFalse(self.root.exists())
+        self.submit()
+        with self.assertRaises(c.Stop):
+            self.cli(*self.options, "--send")
+        self.assertEqual(self.status()["worker"], "pending")
+
+    def test_title_drift(self):
+        self.submit()
+        self.append(self.claude, dict(type="custom-title", sessionId=self.dest, customTitle="Changed"))
+        with self.assertRaises(d.Halt):
+            self.work()
+        self.run.assert_not_called()
+
+    def test_job_tamper(self):
+        self.submit()
+        self.job["body"] = "changed"
+        with self.assertRaises(d.Halt):
+            self.work()
+        self.run.assert_not_called()
+
+    def test_origin_drift(self):
+        self.submit()
+        other = str(uuid4())
+        self.add_origin(other)
+        os.environ["CODEX_THREAD_ID"] = other
+        with self.assertRaises((c.Stop, d.Halt)):
+            self.work()
+        self.run.assert_not_called()
+
+    def failed(self, mode, error, delivery, returned):
+        self.mode = mode
+        self.submit()
+        with self.assertRaises(error):
+            self.work()
+        self.assertEqual(self.status()["state"], delivery)
+        self.assertEqual(self.status()["return_state"], returned)
+        with self.assertRaises(d.Halt):
+            self.work()
+        self.assertLessEqual(self.calls.count("queue"), 1)
+
+    def test_missing_input(self):
+        self.failed("missing", d.Halt, "uncertain", "not_sent")
+
+    def test_wrong_reply(self):
+        self.failed("wrong", c.Stop, "uncertain", "not_sent")
+
+    def test_crash(self):
+        self.failed("interrupted", KeyboardInterrupt, "uncertain", "not_sent")
+
+    def test_late_callback(self):
+        with patch.object(c, "wait_history", side_effect=c.Stop("timeout")):
+            self.failed("late", c.Stop, "confirmed", "queued")
+        self.assertTrue(self.cli("--async-reply", self.key)["untrusted"])
+
+    def test_wrong_callback_ack(self):
+        self.failed("bad_ack", d.Halt, "confirmed", "uncertain")
+
+    def test_uncertain_callback_private_recovery(self):
+        self.failed("timeout", subprocess.TimeoutExpired, "confirmed", "uncertain")
+        self.assertEqual(self.cli("--async-reply", self.key)["body"], "private answer: forward me")
+        (self.root / "attempts" / self.key / "answer.txt").write_text("altered")
+        with self.assertRaises(d.Halt):
+            self.cli("--async-reply", self.key)
+
+    def test_renamed_and_unnamed_origins(self):
+        def rename(value):
+            with contextlib.closing(sqlite3.connect(self.home / ".codex/state_5.sqlite")) as db:
+                db.execute("UPDATE threads SET name=?", (value,))
+                db.commit()
+        rename(None)
+        self.assertEqual(self.cli(*self.options, "--preview")["return_name"], "(unnamed)")
+        rename("Origin")
+        self.submit()
+        rename("New topic")
+        self.work()
+        self.assertEqual(self.status()["return_state"], "verified")
+        self.assertTrue(self.cli("--async-reply", self.key)["untrusted"])
+
+    def test_busy_return_waits_before_single_invocation(self):
+        self.submit()
+        lock = self.root / (self.cid + ".lock")
+        lock.write_text("prior")
+        def prior_finishes(_):
+            if lock.is_file():
+                self.assertEqual(lock.read_text(), "prior")
+                lock.unlink()
+        original = c.wait_history
+        def delayed(*args, **kw):
+            self.assertFalse(lock.exists())
+            self.assertGreater(kw["timeout"], 65)
+            return original(*args, **kw)
+        with (patch.object(bg.time, "sleep", side_effect=prior_finishes),
+              patch.object(c, "check_queue", side_effect=[c.BusyQueue("busy"), None, None]),
+              patch.object(c, "wait_history", side_effect=delayed)):
+            self.work()
+        self.assertEqual(self.calls.count("queue"), 1)
+        self.assertEqual(self.status()["return_state"], "verified")
+
+    def test_busy_return_exhausted(self):
+        with patch.object(bg, "RETURN_WAIT", 0), patch.object(c, "check_queue", side_effect=c.BusyQueue):
+            self.failed("ok", d.Halt, "confirmed", "not_sent")
+        self.assertNotIn("queue", self.calls)
+        self.assertTrue(self.cli("--async-reply", self.key)["untrusted"])
+
+    def test_return_stopped_before_enqueue(self):
+        with patch.object(c, "check_queue", side_effect=[None, c.BusyQueue("new item")]):
+            self.failed("ok", c.BusyQueue, "confirmed", "not_sent")
+        self.assertNotIn("queue", self.calls)
+
+    def test_unverified_origin_metadata(self):
+        self.history.write_text(json.dumps(dict(type="session_meta", payload=dict(
+            id=str(uuid4()), cwd=str(self.cwd)))) + "\n")
+        with self.assertRaises(d.Halt):
+            self.cli(*self.options, "--send")
+        self.run.assert_not_called()
+
+    def test_duplicate_receiver_input(self):
+        self.failed("twice", d.Halt, "uncertain", "not_sent")
+        self.assertNotIn("queue", self.calls)
+
+    def test_no_callback_without_link(self):
+        self.submit()
+        self.mode = "wrong"
+        with self.assertRaises(c.Stop):
+            self.work()
+        with self.assertRaises(d.Halt):
+            self.cli("--async-reply", self.key)
+        self.assertFalse((self.root / "attempts" / self.key / "answer.txt").exists())
+
+    def test_status_reader_sharing_violation(self):
+        self.submit()
+        original = Path.replace
+        retried = []
+        def replace(path, dst):
+            if not retried and dst.name == "status.json":
+                retried.append(path)
+                raise PermissionError("busy reader")
+            return original(path, dst)
+        with patch.object(Path, "replace", replace):
+            self.work()
+        self.assertEqual(self.calls, ["--resume", "queue"])
+
+    def test_pinned_private_attribution(self):
+        self.submit()
+        self.work()
+        self.append(self.claude, dict(type="custom-title", sessionId=self.dest, customTitle="Renamed"))
+        private = self.cli("--async-reply", self.key)
+        self.assertEqual(private["recipient_title"], "Example")
+        self.assertTrue(private["untrusted"])
+        self.assertNotIn(self.cid, json.dumps(private))
+        (self.root / "attempts" / self.key / "source.txt").write_text("Impostor")
+        with self.assertRaises(d.Halt):
+            self.cli("--async-reply", self.key)
+
+    def test_spawn_failure_does_not_send(self):
+        key = self.cli(*self.options, "--preview")["request_id"]
+        with patch.object(subprocess, "Popen", side_effect=FileNotFoundError):
+            with self.assertRaises(FileNotFoundError):
+                self.cli(*self.options, "--send")
+        self.assertEqual(d.inspect(self.root, key)["worker"], "spawn_failed")
+        self.run.assert_not_called()
+
+    def test_worker_replay_before_dispatch(self):
+        self.submit()
+        bg.resume(self.job)
+        with self.assertRaises(FileExistsError):
+            self.work()
+        self.run.assert_not_called()
+
+    def test_callback_never_changes_recipient(self):
+        self.submit()
+        def switch(*args):
+            result = self.provider(*args)
+            if args[1] == "--resume":
+                os.environ["CODEX_THREAD_ID"] = self.add_origin(str(uuid4())).stem[8:]
+            return result
+        self.run.side_effect = switch
+        with self.assertRaises(d.Halt):
+            self.work()
+        self.assertEqual(self.calls, ["--resume"])
+        self.assertEqual(self.status()["return_state"], "not_sent")
+
+    def test_no_link_no_private_output(self):
+        self.submit()
+        with self.assertRaises(d.Halt):
+            self.cli("--async-reply", self.key)
+        self.run.assert_not_called()
+
+    def test_process_conflict_does_not_change_owner(self):
+        self.submit()
+        lock = self.root / (self.dest + ".lock")
+        lock.write_text("other")
+        with self.assertRaises(c.Stop):
+            self.work()
+        self.assertEqual(lock.read_text(), "other")
+        self.run.assert_not_called()
+
+    def test_worker_process_boundary(self):
+        # Put doubles only in a disposable copy. The real foreground CLI launches
+        # the real worker process and exits while its synthetic turn is blocked.
+        folder = self.home / "copy"
+        folder.mkdir()
+        for name in RUNTIME:
+            shutil.copyfile(Path(c.__file__).parent / name, folder / name)
+        with (folder / "courier.py").open("a", encoding="utf8") as out:
+            out.write(PROVIDER_DOUBLE)
+        env = c.environment()
+        env.update(CODEX_THREAD_ID=self.cid, PATH="")
+        result = subprocess.run([sys.executable, "-E", "-s", "-B", str(folder / "courier.py"),
+                                 *self.options, "--send"], env=env, capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.key = json.loads(result.stdout)["id"]
+        self.assertNotEqual(self.status()["state"], "confirmed")
+        (self.home / "allow").touch()
+        for _ in range(200):
+            if self.status()["worker"] in ("done", "stopped"):
+                break
+            time.sleep(.05)
+        self.assertEqual(self.status()["worker"], "done", self.status())
+        got = subprocess.run([sys.executable, "-E", "-s", "-B", str(folder / "courier.py"),
+                              "--async-reply", self.key], env=env, capture_output=True, timeout=12)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(json.loads(got.stdout)["body"], "offline")
+        self.assertEqual(json.loads(got.stdout)["recipient_title"], "Example")
+        self.assertTrue(self.status()["retrieved"])
+
+
+PROVIDER_DOUBLE = r'''
+if __name__ == "courier":
+    def guard(event, args):
+        if event in ("subprocess.Popen", "socket.connect", "socket.getaddrinfo"):
+            raise AssertionError(event)
+    sys.addaudithook(guard)
+    binary = lambda name: name
+    check_auth = lambda *_: None
+    check_queue = lambda *_: None
+    claude_state = lambda *_: "unloaded"
+    app_server = lambda *_: dict(id=os.environ["CODEX_THREAD_ID"], cwd=str(Path.home() / "caller"))
+    def run(cli, action, *args):
+        if action == "--resume":
+            for _ in range(200):
+                if (Path.home() / "allow").exists():
+                    break
+                time.sleep(.05)
+            else:
+                raise TimeoutError
+            row = dict(type="user", sessionId=args[0], cwd=str(Path.cwd()),
+                       message=dict(role="user", content=args[-1]))
+            with _active.selection.path.open("a") as f:
+                f.write(json.dumps(row) + "\n")
+            return argparse.Namespace(stdout=json.dumps(dict(session_id=args[0], subtype="success",
+                                      result="REPLY " + _active.id + " offline")))
+        assert action == "queue" and args[1] == os.environ["CODEX_THREAD_ID"]
+        path = next((Path.home() / ".codex/sessions").glob("*.jsonl"))
+        with path.open("a") as f:
+            for entry in (
+                    dict(type="event_msg", payload=dict(type="task_started", turn_id="t",
+                         turn_attribution=dict(turn_trigger="queue"))),
+                    dict(type="response_item", payload=dict(type="message", role="user",
+                         content=[dict(type="input_text", text=args[-1])])),
+                    dict(type="event_msg", payload=dict(type="task_complete", turn_id="t"))):
+                f.write(json.dumps(entry) + "\n")
+        return argparse.Namespace(stdout=f"Queued message {UUID(int=1)} for thread {args[1]}")
+'''
