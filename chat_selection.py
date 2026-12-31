@@ -64,16 +64,22 @@ def metadata(path, project):
     session = path.stem
     identity, data = read_file(path)
     title = None
-    found = False
+    last = None
     for row in rows(data):
         if row.get("type") in ("user", "assistant"):
-            ensure(matches(row, project, session), "Session identity or project mismatch")
-            found = True
-        elif row.get("type") == "custom-title":
-            ensure(row.get("sessionId") == session and isinstance(row.get("customTitle"), str),
+            # Claude can change directories during a session. Pin its origin and
+            # latest location, while checking every historical session identity.
+            ensure(row.get("sessionId") == session and not row.get("isSidechain")
+                   and isinstance(row.get("cwd"), str) and Path(row["cwd"]).is_absolute()
+                   and (last is not None or matches(row, project, session)),
+                   "Session identity or project mismatch")
+            last = row
+        elif row.get("type") in ("custom-title", "agent-name"):
+            field = "customTitle" if row["type"] == "custom-title" else "agentName"
+            ensure(row.get("sessionId") == session and isinstance(row.get(field), str),
                    "Invalid title metadata")
-            title = row["customTitle"]
-    ensure(found, "No project evidence for session")
+            title = row[field]
+    ensure(last and matches(last, project, session), "Missing or mismatched current project")
     return dict(session=session, title=title, identity=identity, size=len(data),
                 fingerprint=hashlib.sha256(data).hexdigest())
 

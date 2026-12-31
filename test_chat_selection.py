@@ -301,3 +301,26 @@ class Direct(unittest.TestCase):
             self.execute(self.preview())
         self.assertEqual(lock.read_text(), "other owner")
         self.cli.assert_not_called()
+
+    def test_directory_change_and_return(self):
+        away = self.row(self.home, self.dest, "away")
+        back = self.row(self.project, self.dest, "back")
+        with self.history.open("a") as out:
+            out.write(json.dumps(away) + "\n")
+        with self.assertRaises(Halt):
+            self.preview()
+        with self.history.open("a") as out:
+            out.write(json.dumps(back) + "\n")
+        self.execute(self.preview())
+        self.assertEqual(self.status()["state"], "confirmed")
+
+    def test_wrong_origin_or_mixed_session(self):
+        back = self.row(self.project, self.dest, "back")
+        for rows in ([self.row(self.home, self.dest, "away"), back],
+                     [back, self.row(self.project, str(uuid4()), "other"), back],
+                     [back, dict(back, isSidechain=True), back],
+                     [back, dict(back, cwd="relative"), back]):
+            self.history.write_text("".join(json.dumps(x) + "\n" for x in rows))
+            with self.assertRaises(Halt):
+                self.preview()
+        self.cli.assert_not_called()

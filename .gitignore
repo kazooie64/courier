@@ -17,3 +17,5 @@
 !/test_dispatch_attempt.py
 !/chat_selection.py
 !/test_chat_selection.py
+!/title_selection.py
+!/test_title_selection.py

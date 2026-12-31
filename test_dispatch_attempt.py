@@ -369,3 +369,47 @@ class DispatchTests(unittest.TestCase):
                          [exact + [dict(type="input_image")]], [[], exact]):
             with self.subTest(messages=messages):
                 self.assertRaisesRegex(c.Stop, "batched", read, messages)
+
+    def test_context_notes_are_not_messages(self):
+        env = ("environments.environment_context", dict(type="harness", hook=False))
+        rules = ("agents_md.instructions", dict(type="agents_md"))
+        typed = ("user.text", dict(type="user"))
+
+        def item(*parts, text="<environment_context>", **changes):
+            labels = dict(content_item_kinds=[kind for kind, _ in parts],
+                          content_item_metadata=[dict(provenance=p) for _, p in parts])
+            return dict(type="response_item", payload=dict(type="message", role="user",
+                        content=[dict(type="input_text", text=text) for _ in parts],
+                        internal_chat_message_metadata_passthrough=labels | changes))
+
+        def read(*items):
+            start = dict(type="event_msg", payload=dict(type="task_started", turn_id="a",
+                         turn_attribution=dict(turn_trigger="queue")))
+            end = dict(type="event_msg", payload=dict(type="task_complete", turn_id="a",
+                       last_agent_message="answer"))
+            self.file.write_text("".join(json.dumps(x) + "\n" for x in (start, *items, end)))
+            return c.wait_history(self.file, 0, "expected", 1)
+
+        sent = item(typed, text="expected")
+        for notes in ([item(env)], [item(rules)], [item(rules, env)], [item(rules), item(env)]):
+            with self.subTest(notes=notes):
+                self.assertEqual(read(*notes, sent), "answer")
+                self.assertEqual(read(sent, *notes), "answer")
+        for other in (item(typed), item(env, typed), item(("skills.selected_skill_instructions",
+                      dict(type="skills"))), item(("environments.environment_context", dict(type="user"))),
+                      item((env[0], dict(type="harness", hook=True))), item(("user.text", env[1])),
+                      item((env[0], rules[1])), item(env, content_item_kinds=[]),
+                      item(env, content_item_metadata=[]), item(env, content_item_kinds=None),
+                      item(env, content_item_kinds=[env[0]] * 2), item(env, content_item_metadata=[None]),
+                      item(env, content_item_kinds=[[]]), item(),
+                      item(env, typed, content_item_kinds=[env[0]],
+                           content_item_metadata=[dict(provenance=env[1])])):
+            with self.subTest(other=other):
+                self.assertRaisesRegex(c.Stop, "batched", read, other, sent)
+                self.assertRaisesRegex(c.Stop, "batched", read, item(env), other, sent)
+                self.assertRaisesRegex(c.Stop, "batched", read, sent, other)
+        unlabelled = item(env)
+        del unlabelled["payload"]["internal_chat_message_metadata_passthrough"]
+        self.assertRaisesRegex(c.Stop, "batched", read, unlabelled, sent)
+        # A note never stands in for the message itself.
+        self.assertRaises(c.Stop, read, item(env, text="expected"))

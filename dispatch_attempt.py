@@ -71,7 +71,7 @@ def inspect(directory, key):
     return {k: data[k] for k in ("id", "state", "updated_at", "scope_hash", "expires",
                                 "claimed_at", "stopped_before_launch", "started", "reply_to", "reply_hash",
                                 "sender", "sender_provider", "reply_destination",
-                                "confirmation", "delivery", "receipt_id", "initialization_incomplete") if k in data}
+                                "confirmation", "delivery", "queue_id", "receipt_id", "initialization_incomplete") if k in data}
 
 
 class Attempt:
@@ -121,8 +121,9 @@ class Attempt:
                 continue
             # Direct callers have only a Claude endpoint. Older paired records retain both.
             endpoints = prior["endpoints"]
-            if ("claude" not in endpoints or
-                    ("codex" not in endpoints and prior.get("sender_provider") != "codex")):
+            provider = prior.get("sender_provider")
+            expected = {"claude", "codex"} - {provider}
+            if set(endpoints) != expected or not all(endpoints.values()):
                 raise Halt("Incomplete prior attempt. Inspect before sending")
             if any(endpoints.get(k) == value for k, value in self.data["endpoints"].items()):
                 raise Halt("Unresolved prior attempt. Inspect before sending")
