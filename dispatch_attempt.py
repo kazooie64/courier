@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import re
 import time
 from uuid import uuid4
 
@@ -28,9 +29,15 @@ def scope(args, body, project, route_hash, job):
     sender = args.origin or "claude"
     recipient = "codex" if sender == "claude" else "claude"
     sequence = [recipient] if args.direct else [sender, recipient, sender]
-    return dict(route=args.route, project=str(project), sender=sender, recipient=recipient,
+    endpoints = dict(claude=str(args.claude))
+    attribution = dict(sender=sender)
+    if getattr(args, "current_codex", False):
+        attribution = dict(sender="invoking caller", sender_provider="codex")
+    else:
+        endpoints["codex"] = str(args.codex)
+    return dict(route=args.route, project=str(project), **attribution, recipient=recipient,
                 mode="probe" if args.probe else "direct" if args.direct else "full",
-                endpoints=dict(claude=str(args.claude), codex=str(args.codex)),
+                endpoints=endpoints,
                 turns={p: sequence.count(p) for p in ("codex", "claude")},
                 reply_destination="caller stdout" if args.direct else sender,
                 kind="synthetic probe" if args.probe else args.kind,
@@ -63,7 +70,8 @@ def inspect(directory, key):
     data = _read_attempt(directory / "attempts" / key)
     return {k: data[k] for k in ("id", "state", "updated_at", "scope_hash", "expires",
                                 "claimed_at", "stopped_before_launch", "started", "reply_to", "reply_hash",
-                                "confirmation", "initialization_incomplete") if k in data}
+                                "sender", "sender_provider", "reply_destination",
+                                "confirmation", "delivery", "queue_id", "receipt_id", "initialization_incomplete") if k in data}
 
 
 class Attempt:
@@ -71,7 +79,9 @@ class Attempt:
         self.root = directory / "attempts"
         self.summary = summary
         self.recheck = recheck
-        self.id = secrets.token_hex(12)
+        self.id = summary.get("request_id", secrets.token_hex(12))
+        if not re.fullmatch("[0-9a-f]{24}", self.id):
+            raise Halt("Invalid request ID")
         self.path = self.root / self.id
         self.path.mkdir(parents=True, exist_ok=False, mode=0o700)
         self.key = digest(json.dumps(summary, sort_keys=True))
@@ -79,6 +89,9 @@ class Attempt:
         self.expires = now() + dt.timedelta(seconds=TTL)
         self.data = dict(id=self.id, scope_hash=self.key, expires=self.expires.isoformat(),
                          started=[], endpoints=summary["endpoints"])
+        if "sender_provider" in summary:
+            self.data.update(sender=summary["sender"], sender_provider=summary["sender_provider"],
+                             reply_destination=summary["reply_destination"])
         self.update("not_sent")
 
     def update(self, state, **fields):
@@ -104,8 +117,15 @@ class Attempt:
             if other == self.path or not other.is_dir():
                 continue
             prior = _read_attempt(other)
-            if prior["state"] not in ("not_sent", "confirmed") and any(
-                    self.data["endpoints"][k] == prior["endpoints"][k] for k in ("claude", "codex")):
+            if prior["state"] in ("not_sent", "confirmed"):
+                continue
+            # Direct callers have only a Claude endpoint. Older paired records retain both.
+            endpoints = prior["endpoints"]
+            provider = prior.get("sender_provider")
+            expected = {"claude", "codex"} - {provider}
+            if set(endpoints) != expected or not all(endpoints.values()):
+                raise Halt("Incomplete prior attempt. Inspect before sending")
+            if any(endpoints.get(k) == value for k, value in self.data["endpoints"].items()):
                 raise Halt("Unresolved prior attempt. Inspect before sending")
         if (self.path / "consumed").exists():
             raise Halt("Attempt already claimed")

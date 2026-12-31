@@ -1,0 +1,203 @@
+"""Offline title resolution for the direct, recipient-only CLI."""
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+from uuid import UUID
+
+from chat_selection import Selection, absolute_path, ensure, folder, metadata, private_root, project_path
+from dispatch_attempt import Halt, digest
+
+
+def single(items):
+    ensure(items, "No accessible exact title. Check spelling, profile and project")
+    ensure(len(items) == 1, "Ambiguous title. Specify --project or give one chat a unique title")
+    return items[0]
+
+
+def plain(path):
+    ensure(path.is_file() and not path.is_symlink() and path.resolve(strict=True) == path
+           and path.stat().st_nlink == 1, "Incomplete or redirected session index or history")
+    return path
+
+
+def stamp(path):
+    stat = plain(path).stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def claude_title(path, cache, requested):
+    # Read one record at a time. Never print or retain other conversations.
+    before = stamp(path)
+    key = path, requested
+    if key in cache and cache[key][0] == before:
+        return cache[key][1:]
+    title = cwd = None
+    with path.open("rb") as stream:
+        for line in stream:
+            ensure(line.endswith(b"\n"), "Incomplete Claude record. Retry discovery when idle")
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            ensure(isinstance(row, dict), "Incomplete Claude metadata")
+            kind = row.get("type")
+            if kind in ("custom-title", "agent-name"):
+                label = row.get("customTitle" if kind == "custom-title" else "agentName")
+                ensure(isinstance(label, str), "Invalid Claude title metadata. Narrow with --project")
+                if row.get("sessionId") != path.stem:
+                    # Foreign records cannot assign or replace this file's title.
+                    # A matching foreign label makes discovery inconclusive. The
+                    # selected transcript also goes through strict metadata().
+                    ensure(label != requested, "Conflicting Claude title identity. Narrow with --project")
+                    continue
+                title = label
+            if cwd is None and kind in ("user", "assistant"):
+                cwd = row.get("cwd")
+    ensure(stamp(path) == before, "Claude inventory changed during lookup")
+    cache[key] = before, title, cwd
+    return title, cwd
+
+
+def claude_match(title, project, cache):
+    root = private_root()
+    dirs = [folder(project)] if project else root.iterdir()
+    matches = []
+    for directory in dirs:
+        ensure(not directory.is_symlink() and not directory.is_junction(),
+               "Redirected Claude directory. Narrow with --project")
+        if directory.is_file():
+            continue
+        for path in directory.iterdir():
+            if path.suffix != ".jsonl":
+                continue
+            try:
+                session = str(UUID(path.stem))
+            except ValueError:
+                continue  # e.g. agent-*.jsonl
+            name, cwd = claude_title(path, cache, title)
+            if name != title:
+                continue
+            ensure(session == path.stem and isinstance(cwd, str), "Incomplete matching session")
+            origin = project_path(cwd)
+            ensure(folder(origin) == directory, "Claude session project mismatch")
+            if project and project != origin:
+                continue
+            record = metadata(path, origin)
+            ensure(record["title"] == title, "Claude title changed during selection")
+            matches.append((origin, path, record))
+    return single(matches)
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    ensure(len(result) == len(pairs), "Ambiguous Codex history fields")
+    return result
+
+
+def codex_history(path, session, origin, previous):
+    """Validate every session header. Only an unchanged prefix can reuse prior checks."""
+    before = stamp(path)
+    digestor = hashlib.sha256()
+    with path.open("rb") as stream:
+        if previous:
+            ensure(before[:2] == previous["identity"], "Codex history replaced")
+            remaining = previous["size"]
+            while remaining:
+                block = stream.read(min(remaining, 1024 * 1024))
+                ensure(block, "Codex history truncated")
+                digestor.update(block)
+                remaining -= len(block)
+            ensure(digestor.hexdigest() == previous["fingerprint"], "Codex history changed")
+        found = previous is not None
+        for line in stream:
+            ensure(line.endswith(b"\n"), "Incomplete Codex history")
+            digestor.update(line)
+            row = json.loads(line, object_pairs_hook=unique_fields)
+            ensure(isinstance(row, dict) and isinstance(row.get("type"), str),
+                   "Malformed Codex history")
+            if row["type"] == "session_meta":
+                payload = row.get("payload")
+                ensure(isinstance(payload, dict) and payload.get("id") == session
+                       and isinstance(payload.get("cwd"), str)
+                       and project_path(payload["cwd"]) == origin,
+                       "Codex session metadata does not match the selected ID and project")
+                found = True
+            ensure(found, "Missing initial Codex session metadata")
+        ensure(found and stream.tell() == before[2] and stamp(path) == before,
+               "Missing or unstable Codex history")
+    return dict(session=session, identity=before[:2], size=before[2],
+                modified=before[3], fingerprint=digestor.hexdigest())
+
+
+def codex_match(title, project, previous=None):
+    root = Path.home() / ".codex"
+    db_path = plain(root / "state_5.sqlite")
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+        db.execute("PRAGMA query_only=ON")
+        rows = db.execute("SELECT id,cwd,rollout_path,history_mode FROM threads "
+                          "WHERE archived=0 AND name COLLATE BINARY=?", (title,)).fetchall()
+    matches = []
+    for session, cwd, raw, mode in rows:
+        cwd = absolute_path(cwd)
+        if project and cwd != project:
+            continue
+        matches.append((session, project_path(cwd), raw, mode))
+    session, origin, raw, mode = single(matches)
+    ensure(isinstance(session, str) and str(UUID(session)) == session and mode == "paginated"
+           and isinstance(raw, str), "Codex receiver needs a supported local history")
+    path = plain(absolute_path(raw))
+    ensure(path.is_absolute() and path.is_relative_to(root / "sessions")
+           and path.name.endswith(session + ".jsonl"), "Unexpected Codex history path")
+    return origin, path, codex_history(path, session, origin, previous)
+
+
+class Destination(Selection):
+    new = False
+
+    def __init__(self, args):
+        self.args = args
+        # In-memory only. Re-enumerate every time and fully verify the selected file.
+        self.cache = {}
+        self.project, self.path, self.record = self.lookup()
+        self.session = self.record["session"]
+        stat = self.project.stat()
+        self.project_key = stat.st_dev, stat.st_ino
+
+    def lookup(self):
+        try:
+            private_root()
+            project = project_path(self.args.project) if self.args.project is not None else None
+            if self.args.to == "claude":
+                return claude_match(self.args.title, project, self.cache)
+            return codex_match(self.args.title, project, getattr(self, "record", None))
+        except (ValueError, OSError, sqlite3.Error, TypeError) as exc:
+            raise Halt("Incomplete provider metadata or history. Check profile access and --project") from exc
+
+    def check(self, *, receipt=False):
+        project, path, record = self.lookup()
+        stat = self.project.stat()
+        ensure((project, path, record["session"]) == (self.project, self.path, self.session)
+               and self.project_key == (stat.st_dev, stat.st_ino),
+               "Selected recipient or project changed. Check the exact title again")
+        if receipt:
+            # The queue must append to the verified original. Pin that new snapshot
+            # for the final check after recording the linked answer.
+            ensure(self.args.to == "codex" and record["size"] > self.record["size"],
+                   "Missing new Codex receiver evidence")
+            self.record = record
+        else:
+            ensure(record == self.record, "Recipient history changed")
+
+    def scope(self, body):
+        args = self.args
+        sender = "codex" if args.to == "claude" else "claude"
+        summary = dict(sender="invoking caller", sender_provider=sender, recipient=args.to,
+                       endpoints={args.to: self.session}, project=str(self.project),
+                       mode="direct", kind=args.kind, payload_sha256=digest(body),
+                       reply_to=args.reply_to, reply_destination="caller stdout",
+                       turns={p: int(p == args.to) for p in ("codex", "claude")})
+        # The same request resolves to the same attempt across process restarts.
+        summary["request_id"] = args.request_id or digest(json.dumps(summary, sort_keys=True))[:24]
+        return summary

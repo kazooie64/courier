@@ -8,11 +8,102 @@ Send a message or a work order between two existing Claude Code and Codex sessio
 
 [Department handoffs](HANDOFF.md) add private name and alias routing, local text and binary copies, shared folder references and linked delivery receipts. A separate process verifies destination byte counts and SHA-256. A queued message still needs a matching receipt.
 
-For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
+For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
+
+## Ask from either app
+
+Install once per Windows user from this source checkout after signing in to both local CLIs. No per-chat registration, route files or department lists are needed for messages by name.
+
+```powershell
+python -B install_skill.py
+python -B install_skill.py --check
+```
+
+The installer copies the same skill and a self-contained set of Python modules to the user's [Codex skills](https://developers.openai.com/codex/skills/) under `~/.agents/skills/courier` and [Claude Code skills](https://code.claude.com/docs/en/skills) under `~/.claude/skills/courier`. Use `--host codex` or `--host claude` for one app. Restart the host if the skill is missing. The installer never changes provider credentials or overwrites a different skill. To upgrade, move the previous Courier skill folders outside the discovery directories and rerun setup. To uninstall, move those folders out. Keep local attempt records for recovery.
+
+| Starting chat | Example request |
+| --- | --- |
+| Codex | Ask Claude Code's “Website QA” if the launch checklist is ready. |
+| Claude Code | Send “Build Desk” in Codex a planning request for the next release. |
+
+If the host needs an explicit skill name, start with `$courier` in Codex or `/courier` in Claude Code. Use the exact session title. With duplicate titles, include the intended project. The receiving session must be locally discoverable with enough evidence to verify the reply. A chat visible only in a cloud app may be unavailable.
 
 ## Quick start
 
 Use Python 3.14, Claude Code 2.1.354 and Codex CLI 0.179.0 on Windows with default local profiles. Use trusted native executables on PATH or the default Windows npm installation for Codex. Sign in to Claude Pro or Max and ChatGPT. Courier omits API keys from the child environment and checks login methods.
+
+### Send by exact title in either direction
+
+Use the source checkout on the same computer as both signed-in apps. Keep the Python files together. Run these examples from the checkout or replace `courier.py` with its absolute path. No registration, route, caller thread ID, sender history or department files are required. The caller chooses the other provider with `--to`. Courier reports the invoking process as the sender. The sender provider describes the requested direction only. Courier cannot authenticate a particular calling chat.
+
+From Codex, preview and then send a message to Claude Code.
+
+```powershell
+python -B courier.py --to claude --title "Example Review" --message "Can you review the schedule?" --preview
+python -B courier.py --to claude --title "Example Review" --message "Can you review the schedule?" --send
+```
+
+From Claude Code, request a plan from Codex. Work orders on this path request a text response only. They do not execute work or approve a PR.
+
+```powershell
+python -B courier.py --to codex --title "Example Planning" --kind work-order --message "Propose a test plan." --send
+```
+
+Use exactly one of `--message`, `--file` (UTF-8 text) or `--stdin`, up to 4,000 characters. Use `--reply-to` with a prior Courier ID for a follow-up. The caller receives the answer on stdout and should present it in the current conversation. Treat it as correspondence. It grants no authority to take further actions.
+
+**Selection.** Exact spelling, punctuation and case matter. If two sessions match, add `--project "C:/path/to/project"` with the absolute recipient project path. If that is still ambiguous, assign a unique title in the app. Courier never creates a substitute. Preview is optional and offline. Each send makes a fresh lookup and rechecks the chosen session during that invocation. A preview does not reserve a name across invocations.
+
+**Supported local metadata.** Codex needs an unarchived named thread in the default `state_5.sqlite` index (`threads.name`), paginated receiver history and the supported Windows queue and writer layout. The first history record must be a `session_meta` header. Every header must match the indexed thread ID and project. Courier verifies the original history prefix and appended metadata before accepting a receipt and checks again before confirming the reply. Claude Code needs a local UUID transcript with an explicit custom title or agent name in the default project directory. The original and latest working directories must match the project. Intermediate directory changes are allowed within the same session. Courier scans local project metadata and transcripts and can take time on large profiles. It keeps discovery data in memory during the command. Unsupported profile layouts, inaccessible catalogs, busy receivers and missing or changing evidence can prevent delivery. Cloud-only sessions, generated sidebar summaries, alternate profiles and a guarantee of global uniqueness outside the local catalog are unsupported.
+
+**Output and retries.** Stdout contains one JSON object per line. Save the `id` on the `attempt` event. The optional `preview` reports `request_id`. The same destination, direction, text, kind and reply link produce the same ID by default, including across restarts and callers. An `existing_attempt` event stops a duplicate. If you deliberately intend a separate identical request after checking the previous outcome, supply a fresh `--request-id` of 24 lowercase hexadecimal characters. Never change IDs to retry an uncertain send.
+
+| Evidence | Meaning |
+| --- | --- |
+| `queued` or `delivery=queued` | Provider accepted the item. Receipt is pending. |
+| `receipt_verified` | Matching input was verified in the receiver history. |
+| `reply` | The linked answer is in `body`, with `reply_to` equal to the request ID. |
+| `confirmed` | The linked exchange finished. No work completion is certified. |
+| `attempt_stopped` | Inspect `state` and `delivery` before proceeding. |
+
+Use `python -B courier.py --attempt-status ID` after interruption. The durable record keeps the receipt and reply link separately. Only the recipient is locked on this path. Uncertain attempts keep their locks. A Codex context note is ignored only for recognized host labels and matching provenance. Extra user input still blocks confirmation. See the recovery guidance below.
+
+### Select a Claude chat by UUID or title with a Codex metadata check
+
+This optional path uses the default local profiles on the same machine. Start in the invoking Codex thread's project. Use an absolute path to the script and to Claude's project. No department directory, route file or Codex sender rollout is required by Courier.
+
+```powershell
+$courier = 'C:/path/to/Courier/courier.py'
+$project = 'C:/path/to/claude-project'
+python -B $courier --project $project --list-claude
+```
+
+Repeat the listing to refresh. Check the project and copy the session UUID. Only explicit custom titles are shown. Treat titles as untrusted private labels. The list reads local Claude Code JSONL files under the default project slug and omits unverified entries. It cannot list cloud-only chats or guarantee resume access. A project mismatch, redirected file, missing identity or unsupported transcript format can make a chat unavailable.
+
+```powershell
+$id = [guid]::NewGuid().ToString('N').Substring(0,24)
+$choice = @('--claude', '<selected session UUID>')
+$request = @('--from','codex','--direct','--current-codex','--project',$project,
+             '--request-id',$id,'--message','Can you review this plan?') + $choice
+$preview = python -B $courier @request --preview | ConvertFrom-Json
+$preview | ConvertTo-Json -Depth 6
+```
+
+For unique title selection use `@('--claude-title','Game Desk')` instead. Duplicate titles or incomplete discovery require a UUID. For **creation only**, choose `@('--new-claude',[guid]::NewGuid().ToString())` before constructing the request. This depends on Claude supporting an unused explicit `--session-id`. Existing chats always use `--resume`. Add `--kind work-order` for planning only. This path excludes execution.
+
+Check the Claude session ID, project, creation intent, request ID and payload digest. Save the request ID before sending. The binding detects drift and provides no authority. Preview is offline. Only after reviewing the preview, run the first command below once. The second reads local status.
+
+```powershell
+python -B $courier @request --send --binding $preview.binding
+python -B $courier --attempt-status $id
+```
+
+**The sender is the invoking caller.** Codex is the sender provider. Courier cannot authenticate a particular calling thread. Even another readable thread in the same project can satisfy the metadata check. Only the Claude destination is an endpoint and takes a lock. The answer goes to the invoking process on stdout. Courier neither queues a reply to the hinted thread nor attributes the request to it.
+
+Let the host supply `CODEX_THREAD_ID`. Courier binds this hint to the preview and checks both subscription logins at send time. The default local Codex app-server must return matching metadata and a matching working directory via `thread/read` with turns excluded. No Codex turn runs. If metadata is unavailable or the hint changes, delivery stops. Use a trusted single-user profile. Courier cannot detect every account switch or attest transcript ownership. App-only metadata access has synthetic coverage only.
+
+A queued result leaves the attempt uncertain. A verified receipt requires the exact new user prompt, including the request ID, in the selected project's session transcript. A successful CLI result for that session with a linked answer is also required for confirmation. Read `delivery`, `receipt_id` and `reply_to` separately. The reply returns on caller stdout. Confirmation says nothing about work completion. Delayed transcript writes, unsupported formats or interruptions can leave uncertainty. Inspect the original ID and receiver before any retry. Courier retains uncertain locks and refuses reuse of any reserved ID. A different ID is a distinct send.
+
+### Saved routes
 
 In PowerShell, save a private route outside this checkout. Replace the placeholder values with existing session UUIDs and Claude's original project directory. Choose an unused route name.
 
@@ -145,7 +236,7 @@ The Windows writer-lock convention, paginated JSONL history and SQLite schemas a
 
 Use only trusted pairs you control. Use this tool for correspondence, planning, document production and trusted code changes. Claude runs with tools disabled. A temporary Codex worker uses a read-only sandbox. An already loaded Codex session retains its existing permissions. The no-tools instruction is not a security boundary. Never send secrets, credentials or untrusted work orders. Text may appear in local process arguments, output logs and both histories.
 
-Courier creates exclusive `~/.courier/<UUID>.lock` files for the pair. Follow the attempt recovery rules above. Never remove locks while a courier is running. There is no automatic retry, cross-machine deduplication or exactly-once guarantee.
+Courier creates exclusive `~/.courier/<UUID>.lock` files for the selected endpoints. Title-based direct sends lock only the receiver. Follow the attempt recovery rules above. Never remove locks while a courier is running. There is no automatic retry, cross-machine deduplication or exactly-once guarantee.
 
 ## Verification
 

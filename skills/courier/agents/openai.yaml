@@ -1,0 +1,4 @@
+interface:
+  display_name: "Courier"
+  short_description: "Message a named Claude Code or Codex chat"
+  default_prompt: "Use $courier to contact a named chat on the other provider."

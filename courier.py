@@ -1,5 +1,7 @@
 """Exchange messages and work orders between existing Claude Code and Codex sessions."""
 import argparse
+import chat_selection
+import title_selection
 import dispatch_attempt
 import datetime
 import hashlib
@@ -82,13 +84,23 @@ def ask(cli, session, prompt, allow_idle):
     require(state != "wrong-project", "Run in the Claude project directory or use --route")
     require(state == "unloaded" or (allow_idle and state == "idle"), "Claude session in use")
     global delivery_started
+    selection = getattr(_active, "selection", None)
+    create = selection is not None and selection.new
+    require(not create or state == "unloaded", "New Claude UUID is active")
     if _active:
         _active.before_launch("claude", session, prompt)
     delivery_started = True
-    result = json.loads(run(cli, "--resume", session, "-p", "--output-format", "json",
+    result = json.loads(run(cli, "--session-id" if create else "--resume", session, "-p", "--output-format", "json",
                             "--tools", "", "--safe-mode", "--restricted", "--strict-mcp-config",
                             "--no-chrome", "--disable-slash-commands", "--permission-mode",
                             "dontAsk", "--max-turns", "1", prompt).stdout)
+    if selection:
+        require(result.get("session_id") == session, "Claude returned a different session")
+        if result.get("subtype") == "queued" and not result.get("is_error"):
+            _active.update("uncertain", delivery="queued")
+            raise Stop("Queued only. Check the original attempt before any retry")
+        selection.receipt(prompt, _active)
+        log("receipt_verified", id=_active.id)
     require(result.get("session_id") == session and result.get("subtype") == "success"
             and not result.get("is_error"), "Claude did not confirm the requested session")
     return result["result"].strip()
@@ -118,6 +130,8 @@ def enqueue(cli, target, message):
     result = run(cli, "queue", "--thread", target, "--message", message)
     match = re.search(r"Queued message ([\da-f-]{36}) for thread ([\da-f-]{36})", result.stdout)
     require(match and match[2] == target, "Queue uncertain. Inspect before retrying")
+    if getattr(_active, "named", False):
+        _active.update("uncertain", delivery="queued", queue_id=str(UUID(match[1])))
     log("queued", queue_id=str(UUID(match[1])))
 
 
@@ -168,6 +182,10 @@ def receive(send, get, target, dispatch, expected):
 
 
 def wake(cli, target, dispatch, expected):
+    return app_server(cli, lambda send, get: receive(send, get, target, dispatch, expected))
+
+
+def app_server(cli, operation):
     proc = subprocess.Popen([cli, "app-server", "--listen", "stdio://"], env=environment(),
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     events = queue.Queue()
@@ -198,7 +216,7 @@ def wake(cli, target, dispatch, expected):
     reader = threading.Thread(target=read, daemon=True)
     reader.start()
     try:
-        return receive(send, get, target, dispatch, expected)
+        return operation(send, get)
     finally:
         try:
             proc.stdin.close()
@@ -219,7 +237,7 @@ def claude_state(cli, session):
         return "busy"
     agent = matches[0]
     if agent.get("status") == "idle" and agent.get("kind") == "interactive":
-        if not Path(agent["cwd"]).samefile(Path.cwd()):
+        if not chat_selection.absolute_path(agent["cwd"]).samefile(Path.cwd()):
             return "wrong-project"
         return "idle"
     return "busy"
@@ -236,7 +254,7 @@ def codex_state(target):
     finally:
         db.close()
     require(row and row[1] == "paginated", "Unknown, archived or unsupported Codex session")
-    history = Path(row[0].removeprefix("\\\\?\\")).resolve(strict=True)
+    history = chat_selection.absolute_path(row[0]).resolve(strict=True)
     require(history.is_relative_to((root / "sessions").resolve())
             and history.name.endswith(target + ".jsonl"), "Unexpected history path")
     return writer_state(locks / (target + ".lock")), history
@@ -252,6 +270,25 @@ def writer_state(path):
     except PermissionError:
         return "loaded"
     raise Stop("Ambiguous writer lock. Refusing to start a second writer")
+
+
+# Notes that Codex adds to a turn under the user role, such as after a date change.
+CONTEXT_NOTES = {"environments.environment_context": dict(type="harness", hook=False),
+                 "agents_md.instructions": dict(type="agents_md")}
+
+
+def context_note(payload):
+    # Go by Codex's own labels, never the text, which a sender could imitate.
+    # Missing, unknown or mixed labels still count as a message.
+    labels = payload.get("internal_chat_message_metadata_passthrough")
+    if not isinstance(labels, dict):
+        return False
+    kinds, sources = labels.get("content_item_kinds"), labels.get("content_item_metadata")
+    return (isinstance(kinds, list) and isinstance(sources, list)
+            and 0 < len(payload.get("content") or []) == len(kinds) == len(sources)
+            and all(isinstance(kind, str) and kind in CONTEXT_NOTES and isinstance(source, dict)
+                    and source.get("provenance") == CONTEXT_NOTES[kind]
+                    for kind, source in zip(kinds, sources)))
 
 
 def wait_history(history, offset, prompt, timeout=120):
@@ -285,7 +322,7 @@ def wait_history(history, offset, prompt, timeout=120):
                         return (payload.get("last_agent_message") or "").strip()
                     turn = None
             elif (turn and entry.get("type") == "response_item" and kind == "message"
-                  and payload.get("role") == "user"):
+                  and payload.get("role") == "user" and not context_note(payload)):
                 user_count += 1
                 require(not matched, "Unexpected batched message")
                 parts = payload.get("content") or []
@@ -299,9 +336,13 @@ def wait_history(history, offset, prompt, timeout=120):
 def codex_turn(cli, target, prompt, expected, on_queued=None):
     state, history = codex_state(target)
     log("route", provider="codex", state=state)
+    if getattr(_active, "named", False):
+        require(history == _active.selection.path, "Codex history path changed")
     offset = history.stat().st_size
 
     def dispatch():
+        if getattr(_active, "named", False):
+            _active.receiver_state = state
         require(codex_state(target) == (state, history), "Receiver changed before queueing")
         enqueue(cli, target, prompt)
         if on_queued:
@@ -313,6 +354,10 @@ def codex_turn(cli, target, prompt, expected, on_queued=None):
     else:
         answer = wake(cli, target, dispatch, expected)
         require(wait_history(history, offset, prompt, 10) == answer, "History mismatch")
+    if getattr(_active, "named", False):
+        _active.selection.check(receipt=True)
+        _active.update("uncertain", delivery="receipt_verified", receipt_id=_active.id)
+        log("receipt_verified", id=_active.id)
     require(expected(answer), "Unlinked Codex reply")
     return answer
 
@@ -409,6 +454,17 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
     mid = attempt_id()
     claude, codex = binary("claude"), binary("codex")
     check_auth(claude, codex)
+    selection = getattr(_active, "selection", None)
+    attribution = dict(sender=origin)
+    if getattr(_active, "named", False):
+        require(direct and selection.session == (source if origin == "codex" else target),
+                "Unexpected direct recipient")
+        attribution = dict(sender="invoking caller", sender_provider=origin)
+    elif selection:
+        require(direct and origin == "codex" and target is None, "Unexpected thread endpoint")
+        thread = app_server(codex, lambda send, get: chat_selection.read_metadata(send, get, selection.hint))
+        chat_selection.verify_metadata(thread, selection.hint, selection.cwd)
+        attribution = dict(sender=_active.data["sender"], sender_provider=_active.data["sender_provider"])
     receiver = "codex" if origin == "claude" else "claude"
     if not direct or receiver == "codex":
         check_queue(target)
@@ -417,13 +473,13 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
         state = claude_state(claude, source)
         require(state != "wrong-project", "Run in the Claude project directory or use --route")
         require(state in ("idle", "unloaded"), "Claude is unavailable or busy")
-    packet = dict(id=mid, kind=kind, sender=origin, recipient=receiver,
+    packet = dict(id=mid, kind=kind, **attribution, recipient=receiver,
                   reply_to=reply_to, body=body)
     if order:
         order.reserve(mid, origin, body)
         packet.update(order_id=order.id, output_format=order.fmt, required=order.required)
     data = json.dumps(packet, ensure_ascii=False)
-    log("begin", id=mid, kind=kind, sender=origin, reply_to=reply_to)
+    log("begin", id=mid, kind=kind, **attribution, reply_to=reply_to)
 
     def deliver(provider, prompt, expected):
         global delivery_started
@@ -469,6 +525,8 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
         digest = order.save(answer)
         answer = json.dumps(dict(order_id=order.id, sha256=digest, status="saved",
                                  filename=order.output.name, content=answer), ensure_ascii=False)
+    elif getattr(_active, "named", False) and receiver == "codex":
+        return answer
     else:
         log("reply", reply_to=mid, body=answer)
     if not direct:
@@ -521,11 +579,20 @@ def valid_route_name(name):
 def main():
     global _active
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--to", choices=["claude", "codex"], help="Send directly by exact session title")
+    parser.add_argument("--title", help="Exact recipient title, including case and punctuation")
     parser.add_argument("--preview", action="store_true", help="Describe scope offline")
     parser.add_argument("--send", action="store_true", help="Send one exchange immediately after preflight")
     parser.add_argument("--attempt-status", help="Read local metadata for a 24-hex attempt ID")
     parser.add_argument("--probe", action="store_true", help="Explicit synthetic three-turn probe")
     parser.add_argument("--full", action="store_true", help="Register, answer and confirm")
+    parser.add_argument("--project", help="Absolute recipient project for direct selection")
+    parser.add_argument("--list-claude", action="store_true", help="List local session IDs and custom titles")
+    parser.add_argument("--current-codex", action="store_true", help="Check Codex metadata access and return to the caller")
+    parser.add_argument("--claude-title", help="Unique custom title in the selected project")
+    parser.add_argument("--new-claude", type=UUID, help="Create only with this unused random UUID v4")
+    parser.add_argument("--request-id", help="Stable 24 lowercase hexadecimal characters")
+    parser.add_argument("--binding", help="Selected chat fingerprint from preview")
     parser.add_argument("--claude", type=UUID)
     parser.add_argument("--codex", type=UUID)
     parser.add_argument("--route", help="Private named route under ~/.courier/routes")
@@ -556,6 +623,39 @@ def main():
             seen.add(flag)
     args = parser.parse_args()
     directory = Path.home() / ".courier"
+    selection = None
+    named = args.to is not None or args.title is not None
+    if named:
+        allowed = {"--to", "--title", "--project", "--message", "--stdin", "--file", "--kind",
+                   "--send", "--preview", "--request-id", "--reply-to"}
+        if (seen - allowed or not args.to or not args.title or not args.title.strip()
+                or not (args.preview ^ args.send)
+                or (args.request_id is not None and not re.fullmatch("[0-9a-f]{24}", args.request_id))):
+            parser.error("Use --to PROVIDER --title NAME with --preview or --send and one input")
+        args.direct = True
+        args.origin = "codex" if args.to == "claude" else "claude"
+    if args.list_claude:
+        if not args.project or seen != {"--project", "--list-claude"}:
+            parser.error("Use --list-claude with --project alone")
+        project = chat_selection.project_path(args.project)
+        chats, skipped = chat_selection.inventory(project)
+        log("chats", project=str(project), skipped=skipped,
+            chats=[dict(session=c["session"], title=c["title"]) for c in chats])
+        return
+    if not named and seen.intersection({"--project", "--current-codex", "--claude-title", "--new-claude",
+                          "--request-id", "--binding"}):
+        if (not args.project or not args.current_codex or args.origin != "codex" or not args.direct
+                or not (args.send ^ args.preview) or args.route is not None or args.codex or args.execute
+                or args.order_status or args.attempt_status or args.status or args.full or args.probe
+                or sum(x is not None for x in (args.claude, args.claude_title, args.new_claude)) != 1
+                or not re.fullmatch("[0-9a-f]{24}", args.request_id or "")):
+            parser.error("Use --from codex --direct --current-codex --project PATH --request-id ID "
+                         "with one Claude selector and --preview or --send")
+        if (directory / "attempts" / args.request_id).exists():
+            log("existing_attempt", **dispatch_attempt.inspect(directory, args.request_id))
+            raise Stop("Request ID already reserved. No resend")
+        selection = chat_selection.Selection(args)
+        args.claude = UUID(selection.session)
     if args.attempt_status is not None:
         if len(sys.argv) != 3 or not re.fullmatch("[a-f0-9]{24}", args.attempt_status):
             parser.error("Use --attempt-status ID alone")
@@ -606,7 +706,10 @@ def main():
             parser.error("Provide 1-4000 characters via --message, --file or --stdin")
     elif body is not None or args.direct or args.reply_to or args.kind != "message":
         parser.error("Specify --from claude or --from codex")
-    project = Path.cwd()
+    if named:
+        selection = title_selection.Destination(args)
+        setattr(args, args.to, UUID(selection.session))
+    project = selection.project if selection else Path.cwd()
     route_hash = None
     if args.route:
         if args.claude or args.codex or not valid_route_name(args.route):
@@ -616,10 +719,8 @@ def main():
         route_hash = hashlib.sha256(raw).hexdigest()
         config = json.loads(raw.decode("utf-8-sig"))
         args.claude, args.codex = UUID(config["claude"]), UUID(config["codex"])
-        project = Path(config["project"])
-        require(project.is_absolute() and project.is_dir(), "Unknown Claude working directory")
-        project = project.resolve()
-    if not args.claude or not args.codex:
+        project = chat_selection.project_path(config["project"])
+    if not named and (not args.claude or (not selection and not args.codex)):
         parser.error("Supply --route or both --claude and --codex")
     if args.status:
         if args.origin:
@@ -629,14 +730,32 @@ def main():
             codex=codex_state(str(args.codex))[0],
             locked=any((directory / (str(i) + ".lock")).exists() for i in (args.claude, args.codex)))
         return
-    summary = dispatch_attempt.scope(args, body, project, route_hash, job)
+    summary = (selection.scope(body) if named else
+               dispatch_attempt.scope(args, body, project, route_hash, job))
+    if named:
+        key = summary["request_id"]
+        if (directory / "attempts" / key).exists():
+            log("existing_attempt", **dispatch_attempt.inspect(directory, key))
+            raise Stop("Request already reserved. Inspect original ID before retrying")
+    elif selection:
+        summary.update(request_id=args.request_id, new_claude=selection.new,
+                       metadata_check="Codex thread hint and project access required at send")
+        summary["binding"] = dispatch_attempt.digest(selection.binding + json.dumps(summary, sort_keys=True))
+        require((args.preview and args.binding is None) or args.binding == summary["binding"],
+                "Missing or stale --binding. Review the current preview")
     if args.preview:
         log("preview", **summary)
         return
 
     def recheck():
+        if selection:
+            selection.check()
+        if named and args.to == "codex" and hasattr(attempt, "receiver_state"):
+            check_queue(selection.session)
+            require(codex_state(selection.session) == (attempt.receiver_state, selection.path),
+                    "Codex receiver changed before launch")
         if args.route:
-            require(route_path.read_bytes() == raw and Path(config["project"]).resolve() == project,
+            require(route_path.read_bytes() == raw and chat_selection.project_path(config["project"]) == project,
                     "Route changed")
         if args.file:
             with args.file.open(encoding="utf-8-sig") as f:
@@ -644,18 +763,26 @@ def main():
         if job:
             require(json.loads(args.cases.read_text(encoding="utf-8-sig")) == job.cases,
                     "Acceptance cases changed")
-        require(Path.cwd() == project and all(p.read_text() == attempt.id for p in held),
+        require(chat_selection.absolute_path(Path.cwd()) == project and all(p.read_text() == attempt.id for p in held),
                 "Project or lock changed")
 
     directory.mkdir(mode=0o700, exist_ok=True)
     held = []
-    attempt = dispatch_attempt.Attempt(directory, summary, recheck)
+    try:
+        attempt = dispatch_attempt.Attempt(directory, summary, recheck)
+    except FileExistsError:
+        if named:
+            log("existing_attempt", id=summary["request_id"])
+            raise Stop("Request already reserved. Inspect original ID before retrying") from None
+        raise
+    attempt.selection = selection
+    attempt.named = named
     log("attempt", id=attempt.id, **summary)
     global delivery_started
     delivery_started = False
     try:
         os.chdir(project)
-        for session in sorted({args.codex, args.claude}):
+        for session in sorted(set(summary["endpoints"].values())):
             lock = directory / (str(session) + ".lock")
             try:
                 with lock.open("x") as f:
@@ -666,12 +793,17 @@ def main():
         attempt.claim()
         _active = attempt
         if args.origin:
-            exchange(str(args.claude), str(args.codex), args.origin, args.kind, body,
-                     args.reply_to, args.direct, order, job)
+            answer = exchange(summary["endpoints"].get("claude"), summary["endpoints"].get("codex"),
+                              args.origin, args.kind, body, args.reply_to, args.direct, order, job)
         else:
             probe(str(args.claude), str(args.codex), True)
+        if named and args.to == "codex":
+            selection.check()
         attempt.finish()
-        log("confirmed", id=attempt.id, return_route=summary["reply_destination"])
+        if named and args.to == "codex":
+            log("reply", reply_to=attempt.id, body=answer)
+        log("confirmed", id=attempt.id, return_route=summary["reply_destination"],
+            **({"delivery": "replied", "work_completed": False} if named else {}))
     except BaseException as error:
         if job and order.record.get("state") in {"baseline", "implementing", "testing", "reviewing"}:
             order.update("failed", phase=order.record["state"], reason=type(error).__name__)
@@ -679,7 +811,8 @@ def main():
             order.update("unconfirmed" if delivery_started else "not_sent", reason=type(error).__name__)
         if delivery_started and attempt.data["state"] == "not_sent":
             attempt.update("uncertain")
-        log("attempt_stopped", id=attempt.id, state=attempt.data["state"])
+        log("attempt_stopped", id=attempt.id, state=attempt.data["state"],
+            delivery=attempt.data.get("delivery"))
         raise
     finally:
         _active = None
