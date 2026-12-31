@@ -15,3 +15,5 @@
 !/HANDOFF.md
 !/dispatch_attempt.py
 !/test_dispatch_attempt.py
+!/chat_selection.py
+!/test_chat_selection.py

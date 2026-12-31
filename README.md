@@ -8,11 +8,47 @@ Send a message or a work order between two existing Claude Code and Codex sessio
 
 [Department handoffs](HANDOFF.md) add private name and alias routing, local text and binary copies, shared folder references and linked delivery receipts. A separate process verifies destination byte counts and SHA-256. A queued message still needs a matching receipt.
 
-For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
+For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `chat_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
 
 ## Quick start
 
 Use Python 3.14, Claude Code 2.1.354 and Codex CLI 0.179.0 on Windows with default local profiles. Use trusted native executables on PATH or the default Windows npm installation for Codex. Sign in to Claude Pro or Max and ChatGPT. Courier omits API keys from the child environment and checks login methods.
+
+### Select a Claude chat without a route
+
+This optional path uses the default local profiles on the same machine. Start in the invoking Codex thread's project. Use an absolute path to the script and to Claude's project. No department directory, route file or Codex sender rollout is required by Courier.
+
+```powershell
+$courier = 'C:/path/to/Courier/courier.py'
+$project = 'C:/path/to/claude-project'
+python -B $courier --project $project --list-claude
+```
+
+Repeat the listing to refresh. Check the project and copy the session UUID. Only explicit custom titles are shown. Treat titles as untrusted private labels. The list reads local Claude Code JSONL files under the default project slug and omits unverified entries. It cannot list cloud-only chats or guarantee resume access. A project mismatch, redirected file, missing identity or unsupported transcript format can make a chat unavailable.
+
+```powershell
+$id = [guid]::NewGuid().ToString('N').Substring(0,24)
+$choice = @('--claude', '<selected session UUID>')
+$request = @('--from','codex','--direct','--current-codex','--project',$project,
+             '--request-id',$id,'--message','Can you review this plan?') + $choice
+$preview = python -B $courier @request --preview | ConvertFrom-Json
+$preview | ConvertTo-Json -Depth 6
+```
+
+For unique title selection use `@('--claude-title','Game Desk')` instead. Duplicate titles or incomplete discovery require a UUID. For **creation only**, choose `@('--new-claude',[guid]::NewGuid().ToString())` before constructing the request. This depends on Claude supporting an unused explicit `--session-id`. Existing chats always use `--resume`. Add `--kind work-order` for planning only. This path excludes execution.
+
+Check both IDs, project, creation intent, request ID and payload digest. Save the request ID before sending. The binding detects drift and provides no authority. Preview is offline. Only after reviewing the preview, run the first command below once. The second reads local status.
+
+```powershell
+python -B $courier @request --send --binding $preview.binding
+python -B $courier --attempt-status $id
+```
+
+The trusted invoking Codex host must supply its current `CODEX_THREAD_ID`. Never set it manually. It is a hint, **not caller authentication**. Send checks both subscription logins and requires the default local Codex app-server to return that same thread and working directory via `thread/read` with turns excluded. No Codex turn is launched. This checks metadata access under the local profile. It cannot prove which process invoked Courier, detect every account switch or attest ownership of local transcripts. Use a trusted single-user profile. A UI-readable thread might be unavailable to a separate app-server, especially without a rollout. In that case stop. There is no automatic alternate sender. These contracts have synthetic coverage only.
+
+A queued result leaves the attempt uncertain. A verified receipt requires the exact new user prompt, including the request ID, in the selected project's session transcript. A successful CLI result for that session with a linked answer is also required for confirmation. Read `delivery`, `receipt_id` and `reply_to` separately. The reply returns on caller stdout. Confirmation says nothing about work completion. Delayed transcript writes, unsupported formats or interruptions can leave uncertainty. Inspect the original ID and receiver before any retry. Courier retains uncertain locks and refuses reuse of any reserved ID. A different ID is a distinct send.
+
+### Saved routes
 
 In PowerShell, save a private route outside this checkout. Replace the placeholder values with existing session UUIDs and Claude's original project directory. Choose an unused route name.
 

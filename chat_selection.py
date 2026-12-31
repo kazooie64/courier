@@ -1,0 +1,186 @@
+"""Project-scoped Claude Code discovery and direct caller verification."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from uuid import UUID
+
+from dispatch_attempt import Halt, digest
+
+
+def ensure(condition, reason):
+    if not condition:
+        raise Halt(reason)
+
+
+def project_path(value):
+    ensure(value.is_absolute() and value.is_dir(), "Use an accessible absolute project path")
+    return value.resolve(strict=True)
+
+
+def private_root():
+    home = Path.home()
+    for key, default in (("CODEX_HOME", ".codex"), ("CLAUDE_CONFIG_DIR", ".claude")):
+        if key in os.environ:
+            ensure(Path(os.environ[key]).resolve() == (home / default).resolve(),
+                   "Only default profiles supported")
+    root = home / ".claude" / "projects"
+    ensure(root.resolve() == home.resolve() / ".claude" / "projects",
+           "Redirected profile unavailable")
+    return root
+
+
+def folder(project):
+    path = private_root() / re.sub("[^a-zA-Z0-9]", "-", str(project))
+    ensure(path.resolve() == path, "Redirected project unavailable")
+    return path
+
+
+def read_file(path):
+    ensure(not path.is_symlink() and path.is_file() and path.resolve() == path,
+           "Missing or redirected Claude session")
+    stat = path.stat()
+    ensure(stat.st_nlink == 1, "Linked session unavailable")
+    data = path.read_bytes()
+    ensure(not data or data.endswith(b"\n"), "Incomplete Claude history")
+    return (stat.st_dev, stat.st_ino), data
+
+
+def rows(data):
+    for line in data.splitlines():
+        if line.strip():
+            row = json.loads(line)
+            ensure(isinstance(row, dict), "Unknown Claude history format")
+            yield row
+
+
+def matches(row, project, session):
+    return (row.get("sessionId") == session and not row.get("isSidechain")
+            and isinstance(row.get("cwd"), str) and Path(row["cwd"]) == project)
+
+
+def metadata(path, project):
+    session = path.stem
+    identity, data = read_file(path)
+    title = None
+    found = False
+    for row in rows(data):
+        if row.get("type") in ("user", "assistant"):
+            ensure(matches(row, project, session), "Session identity or project mismatch")
+            found = True
+        elif row.get("type") == "custom-title":
+            ensure(row.get("sessionId") == session and isinstance(row.get("customTitle"), str),
+                   "Invalid title metadata")
+            title = row["customTitle"]
+    ensure(found, "No project evidence for session")
+    return dict(session=session, title=title, identity=identity, size=len(data),
+                fingerprint=hashlib.sha256(data).hexdigest())
+
+
+def inventory(project):
+    directory = folder(project)
+    try:
+        directory.stat()
+    except FileNotFoundError:
+        return [], 0
+    chats, skipped = [], 0
+    for path in directory.iterdir():
+        if path.suffix != ".jsonl":
+            continue
+        try:
+            if str(UUID(path.stem)) == path.stem:
+                chats.append(metadata(path, project))
+        except (ValueError, OSError, Halt):
+            skipped += 1
+    return chats, skipped
+
+
+def caller_id():
+    try:
+        return str(UUID(os.environ["CODEX_THREAD_ID"]))
+    except (KeyError, ValueError):
+        raise Halt("Current Codex thread unavailable. Run inside a supported Codex host") from None
+
+
+def read_sender(send, get, target):
+    send("initialize", {"clientInfo": {"name": "courier", "version": "0.4.0"}}, 1)
+    for step in (1, 2):
+        event = get()
+        while "id" not in event:
+            event = get()
+        ensure(event["id"] == step and "result" in event and "error" not in event,
+               "Codex cannot verify this caller without history")
+        if step == 1:
+            send("initialized", {}, None)
+            send("thread/read", {"threadId": target, "includeTurns": False}, 2)
+    return event["result"]["thread"]
+
+
+def verify_sender(thread, sender, cwd):
+    ensure(isinstance(thread, dict) and thread.get("id") == sender
+           and thread.get("cwd") and project_path(Path(thread["cwd"])) == cwd
+           and not thread.get("archived") and not thread.get("turns"),
+           "Current Codex thread or project could not be verified")
+
+
+class Selection:
+    def __init__(self, args):
+        self.args = args
+        self.sender = caller_id()
+        self.cwd = Path.cwd().resolve()
+        self.project = project_path(args.project)
+        self.new = args.new_claude is not None
+        self.record = self.resolve()
+        self.session = self.record["session"]
+        self.path = folder(self.project) / (self.session + ".jsonl")
+        self.binding = digest(json.dumps([self.sender, str(self.cwd), str(self.project),
+                                          self.record, self.new], sort_keys=True))
+
+    def resolve(self):
+        directory = folder(self.project)
+        if self.new:
+            session = str(self.args.new_claude)
+            ensure(self.args.new_claude.version == 4, "Choose a fresh random UUID v4")
+            root = private_root()
+            try:
+                root.stat()
+            except FileNotFoundError:
+                pass
+            else:
+                for sub in root.iterdir():
+                    ensure(not sub.is_symlink() and not sub.is_junction(), "Redirected profile entry")
+                    if sub.is_dir():
+                        try:
+                            (sub / (session + ".jsonl")).lstat()
+                        except FileNotFoundError:
+                            continue
+                        raise Halt("Claude UUID already used")
+            return dict(session=session, size=0)
+        if self.args.claude_title is None:
+            return metadata(directory / (str(self.args.claude) + ".jsonl"), self.project)
+        chats, skipped = inventory(self.project)
+        name = self.args.claude_title.strip().casefold()
+        found = [c for c in chats if name and (c["title"] or "").casefold() == name]
+        ensure(not skipped and len(found) == 1, "Missing, ambiguous or incomplete title. Select UUID")
+        return found[0]
+
+    def check(self):
+        ensure(caller_id() == self.sender and project_path(self.args.project) == self.project
+               and self.resolve() == self.record, "Sender or selected chat changed. Refresh selection")
+
+    def receipt(self, prompt, attempt):
+        identity, data = read_file(self.path)
+        size = self.record["size"]
+        ensure(self.new or (identity == self.record["identity"]
+                            and hashlib.sha256(data[:size]).hexdigest() == self.record["fingerprint"]),
+               "Claude transcript changed")
+        users = [row for row in rows(data[size:]) if row.get("type") == "user"]
+        ensure(len(users) == 1 and matches(users[0], self.project, self.session)
+               and not users[0].get("isMeta"), "Missing or ambiguous receiver evidence")
+        msg = users[0].get("message", {})
+        content = msg.get("content")
+        ensure(msg.get("role") == "user" and
+               (content == prompt or content == [{"type": "text", "text": prompt}]),
+               "Receiver input did not match")
+        attempt.update("uncertain", delivery="receipt_verified", receipt_id=attempt.id)

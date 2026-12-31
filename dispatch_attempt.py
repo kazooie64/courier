@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import re
 import time
 from uuid import uuid4
 
@@ -63,7 +64,7 @@ def inspect(directory, key):
     data = _read_attempt(directory / "attempts" / key)
     return {k: data[k] for k in ("id", "state", "updated_at", "scope_hash", "expires",
                                 "claimed_at", "stopped_before_launch", "started", "reply_to", "reply_hash",
-                                "confirmation", "initialization_incomplete") if k in data}
+                                "confirmation", "delivery", "receipt_id", "initialization_incomplete") if k in data}
 
 
 class Attempt:
@@ -71,7 +72,9 @@ class Attempt:
         self.root = directory / "attempts"
         self.summary = summary
         self.recheck = recheck
-        self.id = secrets.token_hex(12)
+        self.id = summary.get("request_id", secrets.token_hex(12))
+        if not re.fullmatch("[0-9a-f]{24}", self.id):
+            raise Halt("Invalid request ID")
         self.path = self.root / self.id
         self.path.mkdir(parents=True, exist_ok=False, mode=0o700)
         self.key = digest(json.dumps(summary, sort_keys=True))
