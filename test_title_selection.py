@@ -390,6 +390,125 @@ class Titles(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(Halt):
                 cs.absolute_path(value)
 
+    def fork(self):
+        self.path = self.claude()
+        other = self.path.with_name(str(uuid4()) + ".jsonl")
+        self.append(self.path, *(dict(type="assistant", sessionId=self.sid,
+                    cwd=str(self.proj / "inside")) for _ in range(178)))
+        other.write_bytes(self.path.read_bytes())
+        self.append(self.path, dict(type="assistant", sessionId=self.sid, cwd=str(self.alt)))
+        self.append(other, dict(type="custom-title", sessionId=self.sid, customTitle=self.title),
+                    dict(type="agent-name", sessionId=self.sid, agentName=self.title),
+                    dict(type="custom-title", sessionId=self.sid, customTitle="Earlier"),
+                    dict(type="custom-title", sessionId=other.stem, customTitle="Different"))
+        return other
+
+    def test_fork_owned_title_changed_cwd(self):
+        other = self.fork()
+        prior = other.read_bytes()
+        chats, skipped = cs.inventory(self.proj, named=True)
+        self.assertEqual(([chat["session"] for chat in chats], skipped), ([self.sid], 1))
+        self.assertRaises(Halt, cs.metadata, self.path, self.proj)
+        self.success("claude")
+        self.assertEqual(other.read_bytes(), prior)
+
+    def test_fork_wrong_receipt_project(self):
+        self.fork()
+        original = self.append
+        def moved(path, row):
+            row["cwd"] = str(self.alt / "no-access-needed")
+            original(path, row)
+        self.append = moved
+        self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_called_once()
+        attempt, = (self.dir / "attempts").iterdir()
+        status = inspect(self.dir, attempt.name)
+        self.assertEqual(status["state"], "uncertain")
+        self.assertNotIn("receipt_id", status)
+
+    def test_fork_foreign_never_cached(self):
+        other = self.fork()
+        cache = {}
+        for requested in ("Unrelated", self.title):
+            c.title_selection.claude_title(other, cache, requested)
+            self.assertFalse(cache)
+
+    def test_fork_foreign_not_superseded(self):
+        other = self.fork()
+        previous = other.read_bytes()
+        for row in (dict(type="custom-title", sessionId=self.sid, customTitle=self.title),
+                    dict(type="custom-title", sessionId=other.stem, customTitle=self.title),
+                    dict(type="agent-name", sessionId=other.stem, agentName=" "),
+                    dict(type="agent-name", sessionId=other.stem, agentName="Other", isSidechain=True)):
+            other.write_bytes(previous)
+            self.append(other, row)
+            self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_not_called()
+
+    def test_fork_wrong_owner(self):
+        other = self.fork()
+        self.append(other, self.foreign_title(self.title),
+                    dict(type="custom-title", sessionId=other.stem, customTitle="Different"))
+        self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_not_called()
+
+    def test_fork_reject_linked_history(self):
+        other = self.fork()
+        os.link(other, self.home / "alias")
+        self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_not_called()
+
+    def test_fork_live_state_still_required(self):
+        self.fork()
+        for blocked in ("wrong-project", "busy"):
+            c.claude_state.return_value = blocked
+            self.assertRaises(c.Stop, self.invoke, "claude", "--request-id", uuid4().hex[:24])
+        self.run.assert_not_called()
+
+    def test_fork_wrong_bucket(self):
+        other = self.fork()
+        directory = cs.folder(self.alt)
+        directory.mkdir()
+        other.rename(directory / other.name)
+        self.assertRaises(Halt, self.invoke, "claude")
+        self.invoke("claude", "--project", str(self.proj), mode="--preview")
+
+    def test_fork_mixed_candidate_and_duplicate(self):
+        self.fork()
+        self.assertRaises(Halt, self.invoke, "claude", title="Different")
+        self.claude(self.proj, str(uuid4()))
+        self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_not_called()
+
+    def test_fork_drift_before_send(self):
+        other = self.fork()
+        self.auth.side_effect = lambda *_: self.append(other, dict(
+            type="agent-name", sessionId=other.stem, agentName="Another"))
+        self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_not_called()
+
+    def test_fork_receipt_title_drift(self):
+        other = self.fork()
+        def drift(*args):
+            result = self.provider(*args)
+            self.append(other, dict(type="agent-name", sessionId=self.sid, agentName=self.title))
+            return result
+        self.run.side_effect = drift
+        self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_called_once()
+
+    def test_fork_malformed_later_cwd(self):
+        self.fork()
+        original = self.path.read_bytes()
+        bad = ["relative", None, str(self.alt / ".." / "x")]
+        if os.name == "nt":
+            bad.extend([r"\\server\share", r"\\.\C:\dir", r"C:\dir:stream"])
+        for value in bad:
+            self.path.write_bytes(original)
+            self.append(self.path, dict(type="assistant", sessionId=self.sid, cwd=value))
+            self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_not_called()
+
     def foreign_title(self, title):
         return dict(type="custom-title", sessionId=str(uuid4()), customTitle=title)
 

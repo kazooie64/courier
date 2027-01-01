@@ -224,7 +224,8 @@ def verify_receipt(selection, scope, binding, data, title):
            and hashlib.sha256(prefix[:start]).hexdigest() == binding["record"]["fingerprint"],
            "Original Claude receipt changed")
     inputs = [row for row in chats.rows(prefix[start:]) if row.get("type") == "user"]
-    ensure(len(inputs) == 1, "Ambiguous parent receipt")
+    ensure(len(inputs) == 1 and chats.matches(inputs[0], selection.project, selection.session)
+           and not inputs[0].get("isMeta"), "Ambiguous or mismatched parent receipt")
     prompt = inputs[0]["message"]["content"]
     if isinstance(prompt, list) and len(prompt) == 1:
         prompt = prompt[0]["text"]

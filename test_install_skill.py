@@ -61,6 +61,11 @@ class InstallTests(unittest.TestCase):
         cc.mkdir(parents=True)
         entries = [dict(type="user", sessionId=sessions["claude"], cwd=str(project)),
                    dict(type="custom-title", sessionId=sessions["claude"], customTitle=title)]
+        inherited = str(uuid4())
+        former = [*entries, dict(type="agent-name", sessionId=inherited, agentName="Other")]
+        (cc / (inherited + ".jsonl")).write_text(
+            "".join(json.dumps(row) + "\n" for row in former), encoding="utf8")
+        entries.append(dict(type="assistant", sessionId=sessions["claude"], cwd=str(cwd)))
         (cc / (sessions["claude"] + ".jsonl")).write_text(
             "".join(json.dumps(row) + "\n" for row in entries), encoding="utf8")
         history = self.home / ".codex/sessions" / ("rollout-" + sessions["codex"] + ".jsonl")
