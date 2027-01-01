@@ -111,7 +111,15 @@ def matches(row, project, session):
             and isinstance(row.get("cwd"), str) and absolute_path(row["cwd"]) == project)
 
 
-def metadata(path, project):
+def local_cwd(value):
+    """Validate later session locations lexically. Never access those directories."""
+    if not isinstance(value, str) or "\x00" in value:
+        return False
+    path = absolute_path(value)
+    return ".." not in path.parts and (os.name != "nt" or bool(re.fullmatch("[a-zA-Z]:", path.drive)))
+
+
+def metadata(path, project, *, named=False):
     session = path.stem
     ensure(canonical_id(session), "Invalid Claude session ID")
     identity, data = read_file(path)
@@ -119,24 +127,28 @@ def metadata(path, project):
     last = None
     for row in rows(data):
         if row.get("type") in ("user", "assistant"):
-            # Claude can change directories during a session. Pin its origin and
-            # latest location, while checking every historical session identity.
-            ensure(row.get("sessionId") == session and not row.get("isSidechain")
-                   and isinstance(row.get("cwd"), str) and absolute_path(row["cwd"]).is_absolute()
-                   and (last is not None or matches(row, project, session)),
-                   "Session identity or project mismatch")
+            # Only the first owned conversation row establishes a named route.
+            if named and last is not None:
+                ensure(row.get("sessionId") == session and not row.get("isSidechain")
+                       and local_cwd(row.get("cwd")), "Invalid Claude history identity or location")
+            else:
+                ensure(row.get("sessionId") == session and not row.get("isSidechain")
+                       and isinstance(row.get("cwd"), str) and absolute_path(row["cwd"]).is_absolute()
+                       and (last is not None or matches(row, project, session)),
+                       "Session identity or project mismatch")
             last = row
         elif row.get("type") in ("custom-title", "agent-name"):
             field = "customTitle" if row["type"] == "custom-title" else "agentName"
-            ensure(row.get("sessionId") == session and isinstance(row.get(field), str),
+            ensure(row.get("sessionId") == session and isinstance(row.get(field), str)
+                   and (not named or not row.get("isSidechain")),
                    "Invalid title metadata")
             title = row[field]
-    ensure(last and matches(last, project, session), "Missing or mismatched current project")
+    ensure(last and (named or matches(last, project, session)), "Missing or mismatched current project")
     return dict(session=session, title=title, identity=identity, size=len(data),
                 fingerprint=hashlib.sha256(data).hexdigest())
 
 
-def inventory(project):
+def inventory(project, *, named=False):
     directory = folder(project)
     try:
         directory.stat()
@@ -148,7 +160,7 @@ def inventory(project):
             continue
         try:
             if str(UUID(path.stem)) == path.stem:
-                chats.append(metadata(path, project))
+                chats.append(metadata(path, project, named=named))
         except (ValueError, OSError, Halt):
             skipped += 1
     return chats, skipped
@@ -227,12 +239,16 @@ class Selection:
         ensure(thread_hint() == self.hint and project_path(self.args.project) == self.project
                and self.resolve() == self.record, "Metadata hint or selected chat changed. Refresh selection")
 
-    def receipt(self, prompt, attempt):
-        identity, data = read_file(self.path)
+    def check_receipt_owner(self, identity, data):
         size = self.record["size"]
         ensure(self.new or (identity == self.record["identity"]
                             and hashlib.sha256(data[:size]).hexdigest() == self.record["fingerprint"]),
                "Claude transcript changed")
+
+    def receipt(self, prompt, attempt):
+        identity, data = read_file(self.path)
+        size = self.record["size"]
+        self.check_receipt_owner(identity, data)
         users = [row for row in rows(data[size:]) if row.get("type") == "user"]
         ensure(len(users) == 1 and matches(users[0], self.project, self.session)
                and not users[0].get("isMeta"), "Missing or ambiguous receiver evidence")

@@ -32,12 +32,18 @@ def claude_title(path, cache, requested):
     # Read one record at a time. Never print or retain other conversations.
     before = stamp(path)
     key = path, requested
-    if key in cache and cache[key][0] == before:
-        return cache[key][1:]
-    title = cwd = None
+    cached = cache.pop(key, None)
+    if cached and cached[0] == before:
+        cache[key] = cached
+        return cached[1:]
+    title = cwd = foreign = None
+    last_owner = None
+    last_is_sidechain = has_foreign = False
+    evidence = hashlib.sha256()
     with path.open("rb") as stream:
         for line in stream:
             ensure(line.endswith(b"\n"), "Incomplete Claude record. Retry discovery when idle")
+            evidence.update(line)
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -46,24 +52,33 @@ def claude_title(path, cache, requested):
             if kind in ("custom-title", "agent-name"):
                 label = row.get("customTitle" if kind == "custom-title" else "agentName")
                 ensure(isinstance(label, str), "Invalid Claude title metadata. Narrow with --project")
-                if row.get("sessionId") != path.stem:
-                    # Foreign records cannot assign or replace this file's title.
-                    # A matching foreign label makes discovery inconclusive. The
-                    # selected transcript also goes through strict metadata().
-                    ensure(label != requested, "Conflicting Claude title identity. Narrow with --project")
+                last_owner = row.get("sessionId")
+                last_is_sidechain = row.get("isSidechain")
+                if last_owner != path.stem:
+                    has_foreign = True
+                    if label == requested:
+                        ensure(canonical_id(last_owner) and not row.get("isSidechain")
+                               and foreign in (None, last_owner), "Conflicting Claude title owners")
+                        foreign = last_owner
                     continue
                 title = label
             if cwd is None and kind in ("user", "assistant"):
                 cwd = row.get("cwd")
     ensure(stamp(path) == before, "Claude inventory changed during lookup")
-    cache[key] = before, title, cwd
-    return title, cwd
+    if foreign:
+        ensure(canonical_id(path.stem) and last_owner == path.stem and title and title.strip()
+               and title != requested and not last_is_sidechain,
+               "Unresolved foreign Claude title")
+        return title, cwd, (foreign, digest(json.dumps([path.stem, before[:2], evidence.hexdigest()])))
+    if not has_foreign and title != requested:
+        cache[key] = before, title, cwd, None
+    return title, cwd, None
 
 
 def claude_match(title, project, cache):
     root = private_root()
     dirs = [folder(project)] if project else root.iterdir()
-    matches = []
+    matches, witnesses = [], []
     for directory in dirs:
         ensure(not directory.is_symlink() and not directory.is_junction(),
                "Redirected Claude directory. Narrow with --project")
@@ -76,18 +91,29 @@ def claude_match(title, project, cache):
                 UUID(path.stem)
             except ValueError:
                 continue  # e.g. agent-*.jsonl
-            name, cwd = claude_title(path, cache, title)
+            name, cwd, foreign = claude_title(path, cache, title)
+            if foreign:
+                witnesses.append((directory, cwd, *foreign))
             if name != title:
                 continue
             ensure(canonical_id(path.stem) and isinstance(cwd, str), "Incomplete matching session")
-            origin = project_path(cwd)
+            original = absolute_path(cwd)
+            if project:
+                ensure(original == project, "Matching Claude origin differs from scoped project")
+            origin = project_path(original)
+            ensure(original == origin, "Redirected Claude origin")
             ensure(folder(origin) == directory, "Claude session project mismatch")
-            if project and project != origin:
-                continue
-            record = metadata(path, origin)
+            record = metadata(path, origin, named=True)
             ensure(record["title"] == title, "Claude title changed during selection")
             matches.append((origin, path, record))
-    return single(matches)
+    origin, path, record = single(matches)
+    for directory, cwd, owner, _ in witnesses:
+        ensure(directory == path.parent and owner == record["session"]
+               and (cwd is None or absolute_path(cwd) == origin),
+               "Foreign Claude title has no verified owner in this project")
+    if witnesses:
+        record["ownership"] = digest(json.dumps(sorted(item[-1] for item in witnesses)))
+    return origin, path, record
 
 
 def unique_fields(pairs):
@@ -170,6 +196,8 @@ class Destination(Selection):
             private_root()
             project = project_path(self.args.project) if self.args.project is not None else None
             if self.args.to == "claude":
+                ensure(project is None or absolute_path(self.args.project) == project,
+                       "Redirected project unavailable")
                 return claude_match(self.args.title, project, self.cache)
             return codex_match(self.args.title, project, getattr(self, "record", None))
         except (ValueError, OSError, sqlite3.Error, TypeError) as exc:
@@ -189,6 +217,17 @@ class Destination(Selection):
             self.record = record
         else:
             ensure(record == self.record, "Recipient history changed")
+
+    def check_receipt_owner(self, identity, data):
+        super().check_receipt_owner(identity, data)
+        # Re-resolve the owner and every competing title against the received bytes.
+        project, path, record = self.lookup()
+        info = project.stat()
+        ensure(project == self.project and path == self.path and record["session"] == self.session
+                and (info.st_dev, info.st_ino) == self.project_key
+                and record.get("ownership") == self.record.get("ownership")
+                and record["identity"] == identity and record["fingerprint"] == hashlib.sha256(data).hexdigest(),
+               "Claude receipt owner changed")
 
     def scope(self, body):
         args = self.args

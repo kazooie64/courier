@@ -75,7 +75,7 @@ class Route:
             return info["id"], record
         sid = claude_hint(self.args.current_claude)
         path = plain(chats.folder(self.project) / (sid + ".jsonl"))
-        record = chats.metadata(path, self.project)
+        record = chats.metadata(path, self.project, named=True)
         if hasattr(self, "record"):
             with path.open("rb") as stream:
                 ensure(hashlib.sha256(stream.read(self.record["size"])).hexdigest()
@@ -120,6 +120,7 @@ def check_claude_receipt(attempt):
     st = project.stat()
     ensure(project == target.project and path == target.path and current["session"] == target.session
            and target.project_key == (st.st_dev, st.st_ino)
+           and current.get("ownership") == target.record.get("ownership")
            and current["identity"] == target.record["identity"], "Changed Claude recipient")
     with path.open("rb") as stream:
         ensure(hashlib.sha256(stream.read(attempt.data["receipt_size"])).hexdigest()

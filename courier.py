@@ -258,7 +258,10 @@ def claude_state(cli, session):
         return "busy"
     agent = matches[0]
     if agent.get("status") == "idle" and agent.get("kind") == "interactive":
-        if not chat_selection.absolute_path(agent["cwd"]).samefile(Path.cwd()):
+        live = chat_selection.absolute_path(agent["cwd"])
+        if getattr(_active, "named", False) and live != Path.cwd():
+            return "wrong-project"
+        if not live.samefile(Path.cwd()):
             return "wrong-project"
         return "idle"
     return "busy"
@@ -886,7 +889,7 @@ def main(*, pending=None):
         if not args.project or seen != {"--project", "--list-claude"}:
             parser.error("Use --list-claude with --project alone")
         project = chat_selection.project_path(args.project)
-        chats, skipped = chat_selection.inventory(project)
+        chats, skipped = chat_selection.inventory(project, named=True)
         log("chats", project=str(project), skipped=skipped,
             chats=[dict(session=c["session"], title=c["title"]) for c in chats])
         return

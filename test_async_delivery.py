@@ -746,6 +746,47 @@ courier.main()
     def retrieve(self, sid=None):
         return self.cli("--retrieve-copy", self.key, "--recipient", sid or self.dest)
 
+    def fork_history(self):
+        other = self.claude.with_name(str(uuid4()) + ".jsonl")
+        other.write_bytes(self.claude.read_bytes())
+        self.append(other, dict(type="custom-title", sessionId=other.stem, customTitle="Other"))
+        self.append(self.claude, dict(type="assistant", sessionId=self.dest, cwd=str(self.home / "sibling")))
+        return other
+
+    def test_fork_copy_retrieval_and_follow_up(self):
+        other = self.fork_history()
+        prior = other.read_bytes()
+        self.copy_request()
+        self.copy_submit()
+        self.work()
+        self.cli("--async-reply", self.key)
+        self.append(self.claude, dict(type="user", sessionId=self.dest, cwd=str(self.home / "sibling")))
+        with contextlib.chdir(self.project):
+            self.assertEqual(Path(self.retrieve()["path"]), self.payload)
+        self.follow(self.key)
+        self.assertEqual(other.read_bytes(), prior)
+        self.assertFalse((self.home / "sibling").exists())
+
+    def test_fork_binding_and_worker_drift(self):
+        other = self.fork_history()
+        self.copy_request()
+        self.append(other, dict(type="custom-title", sessionId=other.stem, customTitle="Second"))
+        self.assertRaises(c.Stop, self.cli, *self.send)
+        self.copy_request()
+        self.copy_submit()
+        self.append(other, dict(type="custom-title", sessionId=other.stem, customTitle="Third"))
+        self.assertRaises(c.Stop, self.work)
+        self.run.assert_not_called()
+
+    def test_fork_sender_stays_in_original_project(self):
+        self.fork_history()
+        args = self.prepare_return()
+        self.append(self.claude, dict(type="assistant", sessionId=self.dest, cwd=str(self.cwd)))
+        self.assertRaises(d.Halt, self.bound, args)
+        with contextlib.chdir(self.project):
+            self.bound(args)
+        self.run.assert_not_called()
+
     def test_large_copy_and_recovery(self):
         import hashlib
         other = self.claude.parent.parent / "unrelated"
