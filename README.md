@@ -8,7 +8,7 @@ Send a message or a work order between two existing Claude Code and Codex sessio
 
 [Department handoffs](HANDOFF.md) add private name and alias routing, local text and binary copies, shared folder references and linked delivery receipts. A separate process verifies destination byte counts and SHA-256. A queued message still needs a matching receipt.
 
-For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `async_delivery.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
+For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `text_attachment.py`, `async_delivery.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
 
 ## Ask from either app
 
@@ -76,9 +76,30 @@ python -E -s -B $courier --follow-up $parent --message 'I agree' --preview
 python -E -s -B $courier --follow-up $parent --message 'I agree' --send
 ```
 
-Preview is local and shows the private recipient title and parent ticket. Send creates a linked background message. It accepts plain text via `--message` or `--stdin` only. It never attaches earlier correspondence or files. An identical follow-up on the same parent reuses the request ID and stops a duplicate. To continue the chain use the new reply's ticket.
+Preview is local and shows the private recipient title and parent ticket. Send creates a linked background message. A plain follow-up accepts text via `--message` or `--stdin` only. It never implicitly attaches earlier correspondence or files. An identical follow-up on the same parent reuses the request ID and stops a duplicate. To continue the chain use the new reply's ticket.
 
 The originating Codex chat and project must match. The Claude name must still resolve uniquely to the original session, project and verified transcript. The answer must have been retrieved and the notification turn verified. If verification is pending, inspect the original ticket once it finishes. Missing or conflicting evidence stops the send. The new private `binding.json` stores session and project evidence alongside each answer, outside shared status. Older tickets without this evidence, synchronous replies and Claude-originated conversations cannot use follow-ups. The local profile and host environment remain trusted as described above.
+
+### Send one revised text file
+
+In Codex, “Send them the revised file” works when the conversation identifies both a verified reply and one specific project file. For example, “Send the first reviewer docs/revision.md and ask whether the dates look right.” The skill asks when either reference is unclear. An incoming answer cannot select a file or authorize a send.
+
+Run from the originating project. With the parent ticket and installed script above, preview the exact file and optional note before sending.
+
+```powershell
+$request = @('--follow-up', $parent, '--attach', 'docs/revision.md', '--message', 'Do the dates look right?')
+$preview = python -E -s -B $courier @request --preview | ConvertFrom-Json
+$preview | Format-List
+# After checking the private preview
+python -E -s -B $courier @request --send --binding $preview.binding
+```
+
+The preview reports the recipient, basename, byte count and SHA-256. A change to the path, bytes, note, parent or selected destination requires a fresh preview. The background worker receives a snapshot at submission and never reopens the source. Repeating the same attachment and note on the same parent cannot trigger a second send. A new revision gets a new ticket.
+
+- Use one project-relative regular `.md`, `.txt` or `.ps1` file of 1–3,072 bytes, strict UTF-8, with a basename up to 180 UTF-8 bytes. A BOM and line endings are preserved. Control characters other than tab, CR and LF are rejected. Absolute paths, dot-prefixed components, traversal, Windows device and stream names, links and reparse points are unsupported.
+- The optional note allows up to 768 characters through `--message` or `--stdin`. Omit it for a receipt request. Courier checks the escaped Windows command length before dispatch. The existing `--file` option reads a message body and remains separate.
+- Claude receives the basename, size, digest and exact text inside the untrusted JSON input. PowerShell is treated as text. Courier disables Claude tools and writes no file in the receiving project. Receipt verification matches the complete input in the selected transcript. A linked answer is separate evidence. Neither proves a file was saved or executed.
+- Keep previews private. Status and notifications omit the file name, path and contents. The provider command line and conversation history can contain the text. Use a trusted workstation and share only material intended for that recipient.
 
 ## Quick start
 

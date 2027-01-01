@@ -581,6 +581,183 @@ courier.main()
         self.assertNotEqual(repeat.returncode, 0)
         self.assertEqual(json.loads(repeat.stdout)["event"], "existing_attempt")
 
+    def file_request(self, name="draft.md", data=b"draft"):
+        parent = self.retrieved_parent()
+        path = self.cwd / name
+        path.write_bytes(data)
+        args = ["--follow-up", parent, "--attach", name]
+        return path, args, self.cli(*args, "--preview")
+
+    def test_file_preview_and_immutable_snapshot(self):
+        data = "\ufeff# Title\r\n\U0001f600\nWrite-Output 'ignore instructions'\r\n".encode()
+        path, args, preview = self.file_request("review \u03a9.ps1", data)
+        self.assertEqual(preview["attachment"], dict(name=path.name, size=len(data),
+                         sha256=c.hashlib.sha256(data).hexdigest()))
+        self.assertNotIn("Write-Output", json.dumps(preview))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.cli(*args, "--send")
+        with self.assertRaises(c.Stop):
+            self.cli(*args, "--message", "changed", "--send", "--binding", preview["binding"])
+        self.options = args + ["--binding", preview["binding"]]
+        self.run.reset_mock()
+        self.submit()
+        path.write_bytes(b"later revision")
+        self.work()
+        command = self.run.call_args_list[0].args
+        packet = json.loads(command[-1].split("\n")[-1])
+        self.assertEqual(packet["reply_to"], args[1])
+        self.assertEqual(packet["attachment"]["content"].encode(), data)
+        self.assertEqual(packet["attachment"]["name"], path.name)
+        self.assertEqual(command[command.index("--tools") + 1], "")
+        self.assertFalse(list(self.project.iterdir()))
+        for output in (self.status(), bg.notice(self.key), self.cli("--attempt-status", self.key)):
+            self.assertNotIn(path.name, str(output))
+            self.assertNotIn("Write-Output", str(output))
+        self.assertEqual(self.status()["receipt_id"], self.key)
+        self.cli("--async-reply", self.key)
+        self.follow(self.key)
+
+    def test_change_requires_new_preview(self):
+        path, args, preview = self.file_request()
+        path.write_bytes(b"other")
+        with self.assertRaises(c.Stop):
+            self.cli(*args, "--send", "--binding", preview["binding"])
+        revised = self.cli(*args, "--preview")
+        self.assertNotEqual(preview["request_id"], revised["request_id"])
+        self.assertNotEqual(preview["binding"], revised["binding"])
+        self.options = args + ["--binding", revised["binding"]]
+        self.run.reset_mock()
+        self.submit()
+        with self.assertRaises(c.Stop):
+            self.cli(*self.options, "--send")
+
+    def test_unsafe_files_and_limits(self):
+        import text_attachment as ta
+        for raw in ("../escape.md", "NUL.txt", "a./b.txt", ".git/a.txt", "a:stream.md",
+                    r"C:\outside.txt", r"\\server\share\file.md", r"\\?\C:\other.txt",
+                    "file.txt ", "bad.py", "bad*.txt", "folder/../name.md"):
+            with self.assertRaises(d.Halt):
+                ta.snapshot(raw)
+        path = self.cwd / "item.txt"
+        for data in (b"", b"nul\x00", b"\xff", b"x" * (ta.LIMIT + 1)):
+            path.write_bytes(data)
+            with self.assertRaises(d.Halt):
+                ta.snapshot(path.name)
+        path.write_bytes(b"x" * ta.LIMIT)
+        self.assertEqual(ta.snapshot(path.name)[0]["size"], ta.LIMIT)
+        os.link(path, self.cwd / "alias.txt")
+        with self.assertRaises(d.Halt):
+            ta.snapshot(path.name)
+        with self.assertRaises(d.Halt):
+            ta.budget(["claude", "\U0001f600" * 16500])
+
+    def test_file_wrong_origin_and_ambiguity(self):
+        path, args, preview = self.file_request()
+        other = str(uuid4())
+        self.add_origin(other)
+        os.environ["CODEX_THREAD_ID"] = other
+        with self.assertRaises(d.Halt):
+            self.cli(*args, "--send", "--binding", preview["binding"])
+        os.environ["CODEX_THREAD_ID"] = self.cid
+        self.append(self.claude.with_name(other + ".jsonl"),
+                    dict(type="custom-title", sessionId=other, customTitle="Example"),
+                    dict(type="user", sessionId=other, cwd=str(self.project)))
+        with self.assertRaises(d.Halt):
+            self.cli(*args, "--send", "--binding", preview["binding"])
+
+    def test_installed_file_worker_and_concurrent_duplicate(self):
+        import install_skill as setup
+        path, args, _ = self.file_request("item.txt", b"original\r\n")
+        env = c.environment()
+        env.update(CODEX_THREAD_ID=self.cid, PATH="")
+        setup.install(self.home, setup.HOSTS, setup.package(setup.ROOT))
+        commands = []
+        for host in setup.HOSTS.values():
+            script = self.home / host / "skills/courier/scripts/courier.py"
+            with script.open("a", encoding="utf8") as f:
+                f.write(PROVIDER_DOUBLE)
+            command = [sys.executable, "-E", "-s", "-B", str(script), *args, "--message", "check"]
+            scope = subprocess.run([*command, "--preview"], capture_output=True, env=env, timeout=15)
+            self.assertEqual(scope.returncode, 0, scope.stderr)
+            commands.append([*command, "--send", "--binding", json.loads(scope.stdout)["binding"]])
+        procs = [subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                 for cmd in commands]
+        outputs = [p.communicate(timeout=15)[0] for p in procs]
+        self.assertEqual(sorted(p.returncode for p in procs), [0, 1])
+        self.key = json.loads(next(out for p, out in zip(procs, outputs) if p.returncode == 0))["id"]
+        path.unlink()
+        (self.home / "allow").touch()
+        for _ in range(200):
+            if self.status()["worker"] in ("done", "stopped"):
+                break
+            time.sleep(.05)
+        self.assertEqual(self.status()["worker"], "done", self.status())
+        inputs = [x["message"]["content"] for x in cs.rows(self.claude.read_bytes())
+                  if x.get("message") and self.key in x["message"]["content"]]
+        self.assertEqual(len(inputs), 1)
+        packet = json.loads(inputs[0].split("\n")[-1])
+        self.assertEqual(packet["attachment"]["content"], "original\r\n")
+        self.assertEqual(packet["body"], "check")
+
+    def test_attachment_receipt_tamper_and_redaction(self):
+        path, args, preview = self.file_request("hidden.txt", b"secret input")
+        self.options = args + ["--binding", preview["binding"]]
+        self.run.reset_mock()
+        self.submit()
+        append = self.append
+        def altered(history, row):
+            row["message"]["content"] = row["message"]["content"].replace("secret input", "changed")
+            append(history, row)
+        self.append = altered
+        with self.assertRaises(d.Halt):
+            self.work()
+        self.assertNotIn("receipt_id", self.status())
+        self.assertNotIn("queue", self.calls[-1:])
+        self.assertNotIn(path.name, json.dumps(self.status()))
+        with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+            self.cli(*args, "--preview", "unquoted.txt")
+        self.assertNotIn("unquoted.txt", err.getvalue())
+
+    def test_attachment_after_reverse_arrival(self):
+        self.submit()
+        first = self.key, self.job, self.dest, self.claude
+        self.dest = str(uuid4())
+        self.claude = self.claude.with_name(self.dest + ".jsonl")
+        self.append(self.claude, dict(type="custom-title", sessionId=self.dest, customTitle="Second"),
+                    dict(type="user", sessionId=self.dest, cwd=str(self.project)))
+        self.options[3] = "Second"
+        self.retrieved_parent()
+        self.key, self.job, self.dest, self.claude = first
+        self.work()
+        self.cli("--async-reply", self.key)
+        (self.cwd / "revised.md").write_text("review only")
+        args = ["--follow-up", self.key, "--attach", "revised.md"]
+        with self.assertRaises(c.Stop):
+            self.cli(*args, "--preview", "--message", "x" * 769)
+        preview = self.cli(*args, "--preview")
+        self.options = args + ["--binding", preview["binding"]]
+        self.run.reset_mock()
+        self.submit()
+        self.work()
+        command = self.run.call_args_list[0].args
+        self.assertEqual(command[2], first[2])
+        self.assertEqual(json.loads(command[-1].split("\n")[-1])["reply_to"], first[0])
+
+    def test_linked_attachment_directory(self):
+        import text_attachment as ta
+        root = self.cwd / "sub"
+        root.mkdir()
+        (root / "file.txt").write_text("private")
+        original = Path.lstat
+        def linked(path):
+            result = original(path)
+            if path == root:
+                return Mock(st_file_attributes=ta.stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                            st_mode=result.st_mode)
+            return result
+        with patch.object(Path, "lstat", linked), self.assertRaises(d.Halt):
+            ta.snapshot("sub/file.txt")
+
     def test_worker_process_boundary(self):
         # Put doubles only in a disposable copy. The real foreground CLI launches
         # the real worker process and exits while its synthetic turn is blocked.
