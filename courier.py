@@ -297,7 +297,22 @@ def context_note(payload):
                     for kind, source in zip(kinds, sources)))
 
 
-def wait_history(history, offset, prompt, timeout=120):
+def callback_skill(payload, turn):
+    # Only the host's selected-skill record for this exact queued turn is context.
+    labels = payload.get("internal_chat_message_metadata_passthrough")
+    parts = payload.get("content")
+    return (isinstance(turn, str) and isinstance(labels, dict)
+            and labels.get("turn_id") == turn and payload.get("turn_id", turn) == turn
+            and labels.get("content_item_kinds") == ["skills.selected_skill_instructions"]
+            and labels.get("content_item_metadata") == [{"provenance": {"type": "skills"}}]
+            and isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+            and parts[0].get("type") == "input_text"
+            and isinstance(parts[0].get("text"), str) and bool(parts[0]["text"].strip()))
+
+
+def wait_history(history, offset, prompt, timeout=120, *, callback_id=None):
+    allow_skill = (isinstance(callback_id, str) and re.fullmatch(r"[a-f0-9]{24}", callback_id)
+                   and prompt == async_delivery.notice(callback_id))
     deadline = time.monotonic() + timeout
     turn = None
     user_count = 0
@@ -329,6 +344,9 @@ def wait_history(history, offset, prompt, timeout=120):
                     turn = None
             elif (turn and entry.get("type") == "response_item" and kind == "message"
                   and payload.get("role") == "user" and not context_note(payload)):
+                if matched and allow_skill and callback_skill(payload, turn):
+                    allow_skill = False
+                    continue
                 user_count += 1
                 require(not matched, "Unexpected batched message")
                 parts = payload.get("content") or []

@@ -21,6 +21,56 @@ import dispatch_attempt as d
 from install_skill import RUNTIME
 
 
+def selected_skill(turn):
+    return dict(type="response_item", payload=dict(
+        type="message", role="user",
+        content=[dict(type="input_text", text="<skill>\nRetrieve the ticket.\n</skill>")],
+        internal_chat_message_metadata_passthrough=dict(
+            turn_id=turn, content_item_kinds=["skills.selected_skill_instructions"],
+            content_item_metadata=[dict(provenance=dict(type="skills"))])))
+
+
+class CallbackHistory(unittest.TestCase):
+    def test_selected_skill_scope(self):
+        ticket = uuid4().hex[:24]
+        prompt = bg.notice(ticket)
+        turn = str(uuid4())
+        start = dict(type="event_msg", payload=dict(type="task_started", turn_id=turn,
+                     turn_attribution=dict(turn_trigger="queue")))
+        end = dict(type="event_msg", payload=dict(type="task_complete", turn_id=turn,
+                   last_agent_message="Displayed"))
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        history = Path(self.enterContext(tempfile.TemporaryDirectory())) / "turn.jsonl"
+
+        def read(*extra, before=False, key=ticket, text=prompt):
+            sent = dict(type="response_item", payload=dict(type="message", role="user",
+                        content=[dict(type="input_text", text=text)]))
+            items = [*extra, sent] if before else [sent, *extra]
+            history.write_text("".join(json.dumps(x) + "\n" for x in [start, *items, end]))
+            return c.wait_history(history, 0, text, timeout=1, callback_id=key)
+
+        note = selected_skill(turn)
+        self.assertEqual(read(note), "Displayed")
+        for kwargs in (dict(before=True), dict(key=None), dict(key=uuid4().hex[:24]),
+                       dict(text="ordinary"), dict(text=prompt + " extra")):
+            self.assertRaisesRegex(c.Stop, "batched", read, note, **kwargs)
+        forged = selected_skill(turn)
+        del forged["payload"]["internal_chat_message_metadata_passthrough"]
+        mixed = selected_skill(turn)
+        mixed["payload"]["content"].append(dict(type="input_text", text="extra"))
+        for invalid in (forged, mixed, selected_skill("different"), selected_skill(None)):
+            self.assertRaisesRegex(c.Stop, "batched", read, invalid)
+        for field, value in (("content_item_kinds", ["user.text"]),
+                             ("content_item_metadata", [{"provenance": {"type": "user"}}]),
+                             ("content_item_kinds", ["skills.selected_skill_instructions", "user.text"]),
+                             ("content_item_metadata", [])):
+            invalid = selected_skill(turn)
+            invalid["payload"]["internal_chat_message_metadata_passthrough"][field] = value
+            self.assertRaisesRegex(c.Stop, "batched", read, invalid)
+        self.assertRaisesRegex(c.Stop, "batched", read, note, forged)
+        self.assertRaisesRegex(c.Stop, "batched", read, note, note)
+
+
 class Background(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -128,6 +178,7 @@ class Background(unittest.TestCase):
                              turn_attribution=dict(turn_trigger="queue"))),
                         dict(type="response_item", payload=dict(type="message", role="user",
                              content=[dict(type="input_text", text=args[-1])])),
+                        selected_skill("T"),
                         dict(type="event_msg", payload=dict(type="task_complete", turn_id="T")))
         target = self.cid if self.mode != "bad_ack" else str(uuid4())
         return Mock(stdout=f"Queued message {uuid4()} for thread {target}")

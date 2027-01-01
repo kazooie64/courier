@@ -231,7 +231,7 @@ def notify(c, attempt, snapshot):
         ensure(len(matches) == 1 and matches[0][1] == target, "Uncertain return queue acknowledgment")
         attempt.update("confirmed", return_state="queued", return_queue_id=str(UUID(matches[0][0])))
     history = Path(info["history"])
-    c.wait_history(history, before["size"], message, timeout=VERIFY_WAIT)
+    c.wait_history(history, before["size"], message, timeout=VERIFY_WAIT, callback_id=key)
     _, after = check_origin(attempt, before)
     ensure(after["size"] > before["size"], "Missing return history")
     attempt.update("confirmed", return_state="verified")
