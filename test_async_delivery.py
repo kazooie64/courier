@@ -717,9 +717,253 @@ courier.main()
         with self.assertRaises(d.Halt):
             self.cli(*args, "--send", "--binding", preview["binding"])
 
+    def copy_request(self, data=b"private binary\x00\xff", parent=None):
+        self.source = self.cwd / "classified.dat"
+        self.source.write_bytes(data)
+        opts = (["--follow-up", parent] if parent else
+                [*self.options, "--project", str(self.project)])
+        self.request = [*opts, "--copy", self.source.name]
+        preview = self.cli(*self.request, "--preview")
+        self.key = preview["request_id"]
+        self.send = [*self.request, "--send", "--binding", preview["binding"]]
+        self.payload = self.root / "inbox" / self.dest / self.key / "payload.bin"
+        return preview
+
+    def copy_submit(self):
+        def capture(cmd, **kw):
+            self.job = json.load(kw["stdin"])
+        with patch.object(subprocess, "Popen", side_effect=capture):
+            event = self.cli(*self.send)
+        self.assertEqual(event["id"], self.key)
+        self.assertEqual(event["copy_state"], "verified")
+        for value in (self.source.name, str(self.project), "private binary", "Origin", "Example"):
+            self.assertNotIn(value, str(event) + str(self.status()))
+        self.assertNotIn(self.source.name, str(self.job))
+
+    def retrieve(self, sid=None):
+        return self.cli("--retrieve-copy", self.key, "--recipient", sid or self.dest)
+
+    def test_large_copy_and_recovery(self):
+        import hashlib
+        other = self.claude.parent.parent / "unrelated"
+        other.mkdir()
+        (other / (str(uuid4()) + ".jsonl")).write_bytes(b"invalid")
+        data = bytes(range(256)) * 65537
+        preview = self.copy_request(data)
+        self.assertEqual(preview["copy"]["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertFalse(self.payload.exists())
+        self.copy_submit()
+        self.source.unlink()
+        self.assertRaises(d.Halt, self.retrieve)
+        self.work()
+        self.assertEqual(self.status()["state"], "confirmed")
+        self.assertEqual(self.status()["delivery"], "receipt_verified")
+        self.assertFalse(self.status()["copy_retrieved"])
+        self.assertRaises(d.Halt, self.retrieve)
+        with contextlib.chdir(self.project):
+            self.assertRaises(d.Halt, self.retrieve, str(uuid4()))
+            result = self.retrieve()
+            self.assertEqual(result["path"], self.retrieve()["path"])
+        self.assertTrue(self.status()["copy_retrieved"])
+        self.assertFalse(self.status()["retrieved"])
+        self.assertEqual(result["name"], self.source.name)
+        self.assertEqual(Path(result["path"]).read_bytes(), data)
+        self.assertFalse(list(self.project.iterdir()))
+        prompt = self.run.call_args_list[0].args[-1]
+        self.assertLess(len(prompt), 4096)
+        self.assertNotIn(self.source.name, prompt)
+        self.assertEqual(json.loads(prompt.splitlines()[-1])["copy"],
+                         dict(ticket=self.key, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
+
+    def test_empty_copy_follow_up(self):
+        parent = self.retrieved_parent()
+        self.copy_request(b"", parent)
+        self.copy_submit()
+        self.work()
+        self.assertEqual(self.payload.read_bytes(), b"")
+        self.assertEqual(self.status()["confirmation"], self.key)
+        self.assertEqual(self.job["summary"]["reply_to"], parent)
+        self.cli("--async-reply", self.key)
+        self.cli("--follow-up", self.key, "--message", "continue", "--preview")
+
+    def test_copy_stale_preview_and_duplicate(self):
+        self.copy_request()
+        original = self.source.read_bytes()
+        self.source.write_bytes(b"changed")
+        self.assertRaises(c.Stop, self.cli, *self.send)
+        self.source.write_bytes(original)
+        changed = ["new" if x == "private request" else x for x in self.send]
+        self.assertRaises(c.Stop, self.cli, *changed)
+        self.copy_submit()
+        self.assertRaises(c.Stop, self.cli, *self.send)
+        self.work()
+        self.assertRaises(c.Stop, self.cli, *self.send)
+        self.assertEqual(self.calls.count("--resume"), 1)
+
+    def test_copy_unique_title_and_caller_specific_id(self):
+        first = self.copy_request()
+        self.request = [*self.options, "--copy", self.source.name]
+        self.send = [*self.request, "--send", "--binding",
+                     self.cli(*self.request, "--preview")["binding"]]
+        self.copy_submit()
+        self.work()
+        first_id = self.key
+        self.assertRaises(c.Stop, self.cli, *self.send)
+        self.cid = str(uuid4())
+        self.history = self.add_origin(self.cid)
+        with patch.dict(os.environ, CODEX_THREAD_ID=self.cid):
+            second = self.cli(*self.request, "--preview")
+            self.assertNotEqual(first["request_id"], second["request_id"])
+            self.assertRaises(c.Stop, self.cli, *self.send)
+            self.key = second["request_id"]
+            self.send[-1] = second["binding"]
+            self.copy_submit()
+            self.assertTrue((self.root / "inbox" / self.dest / first_id / "payload.bin").is_file())
+
+    def test_copy_error_privacy(self):
+        for flags in (["--copy", "secret", "fragment.dat"], ["--copy=secret", "--bad=fragment.dat"],
+                      ["--retrieve-copy", "secret", "--recipient", "fragment.dat"]):
+            with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                self.cli(*flags)
+            for word in ("secret", "fragment.dat"):
+                self.assertNotIn(word, errors.getvalue())
+
+    def test_copy_title_drift(self):
+        self.copy_request()
+        self.copy_submit()
+        self.append(self.claude, dict(type="custom-title", sessionId=self.dest, customTitle="Changed"))
+        self.assertRaises(d.Halt, self.work)
+        self.run.assert_not_called()
+        self.assertEqual(self.status()["state"], "not_sent")
+
+    def test_copy_title_changed_during_turn(self):
+        self.copy_request()
+        self.copy_submit()
+        def change(*args):
+            result = self.provider(*args)
+            self.append(self.claude, dict(type="custom-title", sessionId=self.dest, customTitle="Changed"))
+            return result
+        self.run.side_effect = change
+        self.assertRaises(d.Halt, self.work)
+        self.assertEqual(self.status()["state"], "uncertain")
+        self.assertEqual(self.calls, ["--resume"])
+
+    def test_copy_inbox_reparse(self):
+        self.copy_request()
+        inbox = self.root / "inbox"
+        inbox.mkdir(parents=True)
+        original = Path.lstat
+        def linked(path):
+            result = original(path)
+            if path == inbox:
+                return Mock(st_file_attributes=1024, st_mode=result.st_mode)
+            return result
+        with patch.object(Path, "lstat", linked):
+            self.assertRaises(d.Halt, self.cli, *self.send)
+        self.assertFalse(list(inbox.iterdir()))
+        self.run.assert_not_called()
+
+    def test_copy_missing_linked_evidence(self):
+        self.copy_request()
+        self.copy_submit()
+        self.work()
+        (self.root / "attempts" / self.key / "answer.txt").unlink()
+        with contextlib.chdir(self.project):
+            self.assertRaises(d.Halt, self.retrieve)
+        self.assertFalse(self.status()["copy_retrieved"])
+
+    def test_copy_unsafe(self):
+        self.copy_request()
+        for bad in ("../classified.dat", "Classified.dat", "classified.dat:unsafe", "CON",
+                    ".private", str(self.source), "sub//x", "a\x7fb"):
+            self.assertRaises(d.Halt, self.cli, *self.request[:-1], bad, "--preview")
+        with self.source.open("wb") as stream:
+            stream.truncate(32 * 1024 * 1024 + 1)
+        self.assertRaises(d.Halt, self.cli, *self.request, "--preview")
+        self.source.write_bytes(b"x")
+        os.link(self.source, self.cwd / "alias")
+        self.assertRaises(d.Halt, self.cli, *self.request, "--preview")
+
+    def test_copy_private_metadata_substitution(self):
+        self.copy_request()
+        self.copy_submit()
+        metadata = self.payload.with_name("metadata.json")
+        value = json.loads(metadata.read_bytes())
+        value["name"] = "substitute.txt"
+        metadata.write_text(json.dumps(value))
+        self.assertRaises(d.Halt, self.work)
+        self.run.assert_not_called()
+        self.assertEqual(self.status()["copy_state"], "failed")
+
+    def test_copy_interrupted_callback(self):
+        self.copy_request()
+        self.copy_submit()
+        self.mode = "timeout"
+        self.assertRaises(subprocess.TimeoutExpired, self.work)
+        self.assertEqual(self.status()["state"], "confirmed")
+        with contextlib.chdir(self.project):
+            self.assertEqual(self.retrieve()["path"], str(self.payload))
+        self.assertEqual(self.cli("--async-reply", self.key)["reply_to"], self.key)
+        self.assertEqual(self.calls, ["--resume", "queue"])
+
+    def test_copy_collision(self):
+        self.copy_request()
+        self.payload.parent.mkdir(parents=True)
+        self.payload.write_bytes(b"preserved")
+        self.assertRaises(d.Halt, self.cli, *self.send)
+        self.assertEqual(self.payload.read_bytes(), b"preserved")
+        self.run.assert_not_called()
+
+    def test_copy_prelaunch_substitution(self):
+        self.copy_request()
+        self.copy_submit()
+        replacement = self.payload.with_name("other")
+        replacement.write_bytes(self.payload.read_bytes())
+        replacement.replace(self.payload)
+        self.assertRaises(d.Halt, self.work)
+        self.run.assert_not_called()
+        self.assertEqual(self.status()["state"], "not_sent")
+
+    def test_copy_mutation_during_delivery(self):
+        self.copy_request()
+        self.copy_submit()
+        def change(*args):
+            result = self.provider(*args)
+            self.payload.write_bytes(b"x" * self.payload.stat().st_size)
+            return result
+        self.run.side_effect = change
+        self.assertRaises(d.Halt, self.work)
+        self.assertEqual(self.status()["state"], "uncertain")
+        self.assertNotIn("receipt_id", self.status())
+        self.assertEqual(self.calls, ["--resume"])
+
+    def test_copy_tamper_after_confirmation(self):
+        self.copy_request()
+        self.copy_submit()
+        self.work()
+        with contextlib.chdir(self.project):
+            original = self.claude.read_bytes()
+            self.claude.write_bytes(original.replace(b"private request", b"changed request"))
+            self.assertRaises(d.Halt, self.retrieve)
+            self.claude.write_bytes(original)
+            self.payload.unlink()
+            self.assertRaises(d.Halt, self.retrieve)
+            self.assertEqual(self.status()["copy_state"], "unverified")
+
+    def test_installed_copy_concurrent_duplicate(self):
+        self.installed_concurrent(True)
+
     def test_installed_file_worker_and_concurrent_duplicate(self):
+        self.installed_concurrent(False)
+
+    def installed_concurrent(self, copy):
         import install_skill as setup
-        path, args, _ = self.file_request("item.txt", b"original\r\n")
+        if copy:
+            self.copy_request()
+            path, args = self.source, [
+                *self.options[:-2], "--project", str(self.project), "--copy", self.source.name]
+        else:
+            path, args, _ = self.file_request("item.txt", b"original\r\n")
         env = c.environment()
         env.update(CODEX_THREAD_ID=self.cid, PATH="")
         setup.install(self.home, setup.HOSTS, setup.package(setup.ROOT))
@@ -748,7 +992,11 @@ courier.main()
                   if x.get("message") and self.key in x["message"]["content"]]
         self.assertEqual(len(inputs), 1)
         packet = json.loads(inputs[0].split("\n")[-1])
-        self.assertEqual(packet["attachment"]["content"], "original\r\n")
+        if copy:
+            self.assertEqual((self.root / "inbox" / self.dest / self.key / "payload.bin").read_bytes(), b"private binary\x00\xff")
+            self.assertEqual(packet["copy"]["ticket"], self.key)
+        else:
+            self.assertEqual(packet["attachment"]["content"], "original\r\n")
         self.assertEqual(packet["body"], "check")
 
     def test_attachment_receipt_tamper_and_redaction(self):

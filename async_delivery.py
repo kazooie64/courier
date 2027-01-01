@@ -101,6 +101,9 @@ def submit(c, attempt, args, body, snapshot):
         if not launched:
             attempt.update("not_sent", worker="spawn_failed", return_state="not_sent")
             raise
+    if "copy" in summary:
+        c.log("ticket", id=attempt.id, worker="submitted", copy_state="verified", copy=summary["copy"])
+        return
     c.log("ticket", id=attempt.id, worker="submitted",
           **{k: v for k, v in summary.items() if k != "destination_title"})
 
@@ -197,28 +200,32 @@ def parent(directory, key, selection=None):
         ensure(origin_pin(info, data["origin_snapshot"]) == scope["origin_pin"],
                "Parent origin changed")
         if selection is not None:
-            ensure(scope["endpoints"] == {"claude": selection.session}
-                   and selection.project == Path(scope["project"])
-                   and list(selection.project_key) == binding["project_key"]
-                   and list(selection.record["identity"]) == binding["record"]["identity"]
-                   and selection.args.title == title, "Original Claude destination changed")
-            with plain(selection.path).open("rb") as stream:
-                prefix = stream.read(data["receipt_size"])
-            start = binding["record"]["size"]
-            ensure(len(prefix) == data["receipt_size"] > start
-                   and hashlib.sha256(prefix).hexdigest() == data["receipt_hash"]
-                   and hashlib.sha256(prefix[:start]).hexdigest() == binding["record"]["fingerprint"],
-                   "Original Claude receipt changed")
-            inputs = [row for row in chats.rows(prefix[start:]) if row.get("type") == "user"]
-            ensure(len(inputs) == 1, "Ambiguous parent receipt")
-            prompt = inputs[0]["message"]["content"]
-            if isinstance(prompt, list) and len(prompt) == 1:
-                prompt = prompt[0]["text"]
-            ensure(isinstance(prompt, str) and journal.digest(prompt) == data["started"][0]["prompt_hash"],
-                   "Parent prompt evidence changed")
+            verify_receipt(selection, scope, binding, data, title)
         return title, data["scope_hash"]
     except (OSError, KeyError, ValueError, TypeError, sqlite3.Error) as error:
         raise journal.Halt("Missing or invalid follow-up evidence for this chat") from error
+
+
+def verify_receipt(selection, scope, binding, data, title):
+    ensure(scope["endpoints"] == {"claude": selection.session}
+           and selection.project == Path(scope["project"])
+           and list(selection.project_key) == binding["project_key"]
+           and list(selection.record["identity"]) == binding["record"]["identity"]
+           and selection.args.title == title, "Original Claude destination changed")
+    with plain(selection.path).open("rb") as stream:
+        prefix = stream.read(data["receipt_size"])
+    start = binding["record"]["size"]
+    ensure(len(prefix) == data["receipt_size"] > start
+           and hashlib.sha256(prefix).hexdigest() == data["receipt_hash"]
+           and hashlib.sha256(prefix[:start]).hexdigest() == binding["record"]["fingerprint"],
+           "Original Claude receipt changed")
+    inputs = [row for row in chats.rows(prefix[start:]) if row.get("type") == "user"]
+    ensure(len(inputs) == 1, "Ambiguous parent receipt")
+    prompt = inputs[0]["message"]["content"]
+    if isinstance(prompt, list) and len(prompt) == 1:
+        prompt = prompt[0]["text"]
+    ensure(isinstance(prompt, str) and journal.digest(prompt) == data["started"][0]["prompt_hash"],
+           "Parent prompt evidence changed")
 
 
 def retrieval_marker(data):
