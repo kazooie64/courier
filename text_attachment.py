@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import unicodedata
 
 from dispatch_attempt import Halt
 
@@ -23,7 +24,7 @@ def components(raw):
     for part in parts:
         check(part and not part.startswith(".") and part == part.strip()
               and not part.endswith(".") and not ntpath.isreserved(part)
-              and not any(ord(ch) < 32 or ch in '<>:"|?*' for ch in part))
+              and not any(unicodedata.category(ch) == "Cc" or ch in '<>:"|?*' for ch in part))
     check(Path(parts[-1]).suffix.lower() in {".md", ".txt", ".ps1"}
           and len(parts[-1].encode("utf8")) <= 180)
     return parts
@@ -32,6 +33,10 @@ def components(raw):
 def inspect_path(root, parts):
     path = root
     for i, part in enumerate(parts):
+        # Path equality folds case on Windows. Only accept the exact directory
+        # entry (not a short alias), both before and after reading the file.
+        with os.scandir(path) as entries:
+            check(any(entry.name == part for entry in entries))
         path = path / part
         info = path.lstat()
         check(not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
@@ -57,7 +62,7 @@ def snapshot(raw):
             check(os.path.samestat(opened, after) and before.st_size == len(data) == after.st_size
                   and before.st_mtime_ns == after.st_mtime_ns)
         content = data.decode("utf8")
-        check(all(ord(ch) >= 32 or ch in "\t\r\n" for ch in content))
+        check(all(unicodedata.category(ch) != "Cc" or ch in "\t\r\n" for ch in content))
         return dict(name=parts[-1], size=len(data), sha256=hashlib.sha256(data).hexdigest(),
                     encoding="utf-8", content=content), (parts, opened.st_dev, opened.st_ino)
     except (OSError, ValueError, UnicodeError):

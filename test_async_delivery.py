@@ -631,6 +631,58 @@ courier.main()
         with self.assertRaises(c.Stop):
             self.cli(*self.options, "--send")
 
+    def test_attachment_exact_disk_spelling(self):
+        import text_attachment as ta
+        folder = self.cwd / "Notes"
+        folder.mkdir()
+        path = folder / "Revision Draft.MD"
+        path.write_bytes(b"revision")
+        exact = "Notes/Revision Draft.MD"
+        self.assertEqual(ta.snapshot(exact)[0]["name"], path.name)
+        self.assertEqual(ta.snapshot(exact), ta.snapshot(exact.replace("/", "\\")))
+        for alias in ("notes/Revision Draft.MD", "Notes/revision draft.md", "Notes/Revision Draft.md"):
+            with self.subTest(alias=alias), self.assertRaises(d.Halt):
+                ta.snapshot(alias)
+
+    def test_attachment_short_alias(self):
+        import text_attachment as ta
+        path = self.cwd / "Revision Draft.txt"
+        path.write_bytes(b"revision")
+        if os.name == "nt":
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            length = ctypes.windll.kernel32.GetShortPathNameW(str(path), buf, len(buf))
+            self.assertTrue(0 < length < len(buf))
+            alias = Path(buf.value).name
+            if alias != path.name:
+                with self.assertRaises(d.Halt):
+                    ta.snapshot(alias)
+        # Also exercise volumes with 8.3 generation disabled. Simulate a
+        # lookup that succeeds for a name absent from the long-name listing.
+        short = self.cwd / "REVISI~1.TXT"
+        if not short.exists():
+            short.write_bytes(b"revision")
+        listing = contextlib.nullcontext(iter([path]))
+        with patch.object(ta.os, "scandir", return_value=listing), self.assertRaises(d.Halt):
+            ta.snapshot(short.name)
+
+    def test_attachment_unicode_controls(self):
+        import text_attachment as ta
+        path = self.cwd / "input.md"
+        for number in [*range(32), *range(127, 160)]:
+            char = chr(number)
+            text = "a" + char + "b"
+            path.write_bytes(text.encode())
+            with self.subTest(code=number):
+                if char in "\t\r\n":
+                    self.assertEqual(ta.snapshot(path.name)[0]["content"], text)
+                else:
+                    with self.assertRaises(d.Halt):
+                        ta.snapshot(path.name)
+                for name in (text + ".md", text + "/input.md"):
+                    with self.assertRaises(d.Halt):
+                        ta.components(name)
+
     def test_unsafe_files_and_limits(self):
         import text_attachment as ta
         for raw in ("../escape.md", "NUL.txt", "a./b.txt", ".git/a.txt", "a:stream.md",
