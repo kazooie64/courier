@@ -182,7 +182,8 @@ class Background(unittest.TestCase):
                         selected_skill("T"),
                         dict(type="event_msg", payload=dict(type="task_complete", turn_id="T")))
         target = self.cid if self.mode != "bad_ack" else str(uuid4())
-        return Mock(stdout=f"Queued message {uuid4()} for thread {target}")
+        queue_id = "00000000-0000-0000-0000-000000000000" if self.mode == "nil_ack" else uuid4()
+        return Mock(stdout=f"Queued message {queue_id} for thread {target}")
 
     def test_scoped_return_after_topic_change(self):
         self.submit()
@@ -1246,6 +1247,94 @@ courier.main()
         attempt.write_text(json.dumps(record))
         self.assertRaises(d.Halt, self.cli, "--retrieve-copy", self.key)
 
+    def test_peer_invalid_recipient_ids(self):
+        # Every field agrees, including filename, transcript and provider index.
+        # None of those should make a nil UUID or a noncanonical spelling valid.
+        invalid = ("00000000-0000-0000-0000-000000000000", "malformed",
+                   "ABCDEF00-1234-4321-8555-0123456789AB", uuid4().hex)
+        for provider in ("claude", "codex"):
+            args = self.peer_args(provider)
+            send = self.bound(args)
+            with contextlib.closing(sqlite3.connect(self.home / ".codex/state_5.sqlite")) as db:
+                if provider == "claude":
+                    self.claude.unlink()
+                else:
+                    db.execute("DELETE FROM threads WHERE name='Example'")
+                    db.commit()
+                for sid in invalid:
+                    with self.subTest(provider=provider, sid=sid):
+                        if provider == "claude":
+                            path = self.claude.with_name(sid + ".jsonl")
+                            self.append(path, dict(type="custom-title", sessionId=sid, customTitle="Example"),
+                                        dict(type="user", sessionId=sid, cwd=str(self.project)))
+                        else:
+                            path = self.home / ".codex/sessions" / ("rollout-" + sid + ".jsonl")
+                            self.append(path, dict(type="session_meta", payload=dict(id=sid, cwd=str(self.project))))
+                            db.execute("INSERT INTO threads VALUES(?,?,?,?,?,0)",
+                                       (sid, "Example", str(self.project), str(path), "paginated"))
+                            db.commit()
+                        self.assertRaises(d.Halt, self.cli, *args, "--preview")
+                        self.assertRaises(d.Halt, self.cli, *send)
+                        path.unlink()
+                        if provider == "codex":
+                            db.execute("DELETE FROM threads WHERE id=?", (sid,))
+                            db.commit()
+        self.run.assert_not_called()
+        self.assertFalse((self.root / "attempts").exists())
+
+    def test_peer_mismatched_identity_before_send(self):
+        for provider in ("codex", "claude"):
+            args = self.peer_args(provider)
+            send = self.bound(args)
+            if provider == "codex":
+                with contextlib.closing(sqlite3.connect(self.home / ".codex/state_5.sqlite")) as db:
+                    sid, name = db.execute("SELECT id,rollout_path FROM threads WHERE name='Example'").fetchone()
+                path = Path(name)
+            else:
+                sid, path = self.dest, self.claude
+            path.write_bytes(path.read_bytes().replace(sid.encode(), str(uuid4()).encode()))
+            self.assertRaises(d.Halt, self.cli, *args, "--preview")
+            self.assertRaises(d.Halt, self.cli, *send)
+        self.run.assert_not_called()
+
+    def test_peer_nil_queue_ack_is_uncertain(self):
+        send = self.bound(self.peer_args("codex"))
+        self.mode = "nil_ack"
+        proc = self.local_process(send, "codex")
+        proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 1)
+        status = self.status()
+        self.assertEqual(status["state"], "uncertain")
+        for field in ("queue_id", "receipt_id", "confirmation"):
+            self.assertNotIn(field, status)
+        self.assertRaises(c.Stop, self.cli, *send)
+
+    def test_peer_queue_ack_identity(self):
+        valid = str(uuid4())
+        nil = "00000000-0000-0000-0000-000000000000"
+        line = f"Queued message {valid} for thread {self.cid}"
+        self.assertEqual(cs.queue_ack(line + "\r\n", self.cid), valid)
+        for bad in (nil, "bad", valid.replace("-", ""), "ABCDEF00-1234-4321-8555-0123456789AB"):
+            self.assertIsNone(cs.queue_ack(line.replace(valid, bad), self.cid))
+            self.assertIsNone(cs.queue_ack(line.replace(self.cid, bad), bad))
+        for bad in (line + "-extra", line.replace(self.cid, str(uuid4())), line + "\n" + line):
+            self.assertIsNone(cs.queue_ack(bad, self.cid))
+
+    def test_return_nil_callback_ack(self):
+        self.failed("nil_ack", d.Halt, "confirmed", "uncertain")
+        self.assertNotIn("return_queue_id", self.status())
+
+    def test_return_nil_saved_queue_id(self):
+        args = self.prepare_return()
+        with contextlib.chdir(self.project):
+            self.completed(self.local_process(self.bound(args)))
+        attempt = self.root / "attempts" / self.key / "status.json"
+        record = json.loads(attempt.read_bytes())
+        record["queue_id"] = "00000000-0000-0000-0000-000000000000"
+        attempt.write_text(json.dumps(record))
+        self.assertRaises(d.Halt, self.cli, "--retrieve-copy", self.key)
+        self.assertFalse(self.status()["copy_retrieved"])
+
     def test_peer_denied(self):
         send = self.bound(self.peer_args())
         with patch.object(c, "check_auth", side_effect=PermissionError):
@@ -1368,7 +1457,8 @@ def run(cli, action, *args):
                      content=[dict(type="input_text", text=args[-1])])),
                 dict(type="event_msg", payload=dict(type="task_complete", turn_id="R",
                      last_agent_message=reply))]
-        result = f"Queued message {uuid4()} for thread {sid}"
+        queue_id = "00000000-0000-0000-0000-000000000000" if os.getenv("MODE") == "nil_ack" else uuid4()
+        result = f"Queued message {queue_id} for thread {sid}"
     with c._active.selection.path.open("a") as stream:
         for row in rows:
             stream.write(json.dumps(row) + "\n")

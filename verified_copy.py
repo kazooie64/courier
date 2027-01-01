@@ -6,7 +6,6 @@ import re
 from pathlib import Path
 import stat
 from types import SimpleNamespace
-from uuid import UUID
 
 import async_delivery as bg
 import chat_selection as chats
@@ -77,7 +76,7 @@ def verify(directory, key, record):
     provider, = record["endpoints"]
     check(provider in ("claude", "codex"))
     sid = record["endpoints"][provider]
-    check(str(UUID(sid)) == sid and record["id"] == key)
+    check(chats.canonical_id(sid) and record["id"] == key)
     path = folder(directory, "inbox", sid, key)
     meta = json.loads(files.read_file(path, ["metadata.json"], 65536)[0])
     scope, name = meta["scope"], meta["name"]
@@ -207,7 +206,7 @@ def evidence(directory, key, sid, project, provider):
             bg.verify_receipt(selection, scope, binding, record, scope["destination_title"])
         else:
             parent = scope["reply_to"]
-            check(re.fullmatch("[0-9a-f]{24}", parent) and record.get("queue_id"))
+            check(re.fullmatch("[0-9a-f]{24}", parent) and chats.canonical_id(record.get("queue_id")))
             _, _, original, prior = evidence(directory, parent, scope["caller_id"],
                                              Path(scope["caller_project"]), "claude")
             check(original["return_id"] == sid == prior["return_id"]

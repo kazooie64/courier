@@ -14,6 +14,24 @@ def ensure(condition, reason):
         raise Halt(reason)
 
 
+def canonical_id(value):
+    """Provider and queue IDs must already be canonical, non-nil UUID strings."""
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = UUID(value)
+    except ValueError:
+        return False
+    return parsed.int != 0 and str(parsed) == value
+
+
+def queue_ack(output, target):
+    match = re.fullmatch(r"Queued message (\S+) for thread (\S+)", output.strip())
+    if match and canonical_id(match[1]) and canonical_id(target) and match[2] == target:
+        return match[1]
+    return None
+
+
 def absolute_path(value):
     """Accept normal and extended drive/UNC paths, never arbitrary device names."""
     ensure(isinstance(value, (str, Path)), "Expected an absolute filesystem path")
@@ -94,6 +112,7 @@ def matches(row, project, session):
 
 def metadata(path, project):
     session = path.stem
+    ensure(canonical_id(session), "Invalid Claude session ID")
     identity, data = read_file(path)
     title = None
     last = None

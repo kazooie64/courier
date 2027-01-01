@@ -148,12 +148,11 @@ def enqueue(cli, target, message):
     delivery_started = True
     resume = ("--resume",) if getattr(_active, "resume_queue", False) else ()
     result = run(cli, "queue", "--thread", target, *resume, "--message", message)
-    matches = list(re.finditer(r"Queued message ([\da-f-]{36}) for thread ([\da-f-]{36})\b", result.stdout))
-    require(len(matches) == 1 and matches[0][2] == target, "Queue uncertain. Inspect before retrying")
-    match = matches[0]
+    queue_id = chat_selection.queue_ack(result.stdout, target)
+    require(queue_id, "Queue uncertain. Inspect before retrying")
     if getattr(_active, "named", False):
-        _active.update("uncertain", delivery="queued", queue_id=str(UUID(match[1])))
-    log("queued", queue_id=str(UUID(match[1])))
+        _active.update("uncertain", delivery="queued", queue_id=queue_id)
+    log("queued", queue_id=queue_id)
 
 
 def receive(send, get, target, dispatch, expected):

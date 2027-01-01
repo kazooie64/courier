@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 from uuid import UUID
 
-from chat_selection import Selection, absolute_path, ensure, folder, metadata, private_root, project_path
+from chat_selection import Selection, absolute_path, canonical_id, ensure, folder, metadata, private_root, project_path
 from dispatch_attempt import Halt, digest
 
 
@@ -73,13 +73,13 @@ def claude_match(title, project, cache):
             if path.suffix != ".jsonl":
                 continue
             try:
-                session = str(UUID(path.stem))
+                UUID(path.stem)
             except ValueError:
                 continue  # e.g. agent-*.jsonl
             name, cwd = claude_title(path, cache, title)
             if name != title:
                 continue
-            ensure(session == path.stem and isinstance(cwd, str), "Incomplete matching session")
+            ensure(canonical_id(path.stem) and isinstance(cwd, str), "Incomplete matching session")
             origin = project_path(cwd)
             ensure(folder(origin) == directory, "Claude session project mismatch")
             if project and project != origin:
@@ -145,7 +145,7 @@ def codex_match(title, project, previous=None):
             continue
         matches.append((session, project_path(cwd), raw, mode))
     session, origin, raw, mode = single(matches)
-    ensure(isinstance(session, str) and str(UUID(session)) == session and mode == "paginated"
+    ensure(canonical_id(session) and mode == "paginated"
            and isinstance(raw, str), "Codex receiver needs a supported local history")
     path = plain(absolute_path(raw))
     ensure(path.is_absolute() and path.is_relative_to(root / "sessions")

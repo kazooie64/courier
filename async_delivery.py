@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from uuid import UUID
 
 import chat_selection as chats
 import dispatch_attempt as journal
@@ -28,12 +27,12 @@ def origin(project, previous=None):
     """Only the inherited thread can receive a return. Never look up a substitute by name."""
     chats.private_root()
     sid = chats.thread_hint()
-    ensure(sid == os.environ.get("CODEX_THREAD_ID") and UUID(sid).int, "Invalid Codex origin")
+    ensure(sid == os.environ.get("CODEX_THREAD_ID") and chats.canonical_id(sid), "Invalid Codex origin")
     return codex_identity(sid, project, previous)
 
 
 def codex_identity(sid, project, previous=None):
-    ensure(str(UUID(sid)) == sid and UUID(sid).int, "Invalid Codex identity")
+    ensure(chats.canonical_id(sid), "Invalid Codex identity")
     root = Path.home() / ".codex"
     db_path = plain(root / "state_5.sqlite")
     with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
@@ -186,7 +185,7 @@ def parent(directory, key, selection=None):
         ensure(data.get("return_id") == chats.thread_hint() and data.get("id") == key
                and data.get("state") == "confirmed" and data.get("confirmation") == key
                and data.get("return_state") == "verified" and data.get("worker") == "done"
-               and data.get("return_queue_id") and data.get("claimed_at")
+               and chats.canonical_id(data.get("return_queue_id")) and data.get("claimed_at")
                and data.get("started") and len(data["started"]) == 1
                and data["started"][0]["provider"] == "claude",
                "Parent is unavailable or not verified in this chat")
@@ -318,9 +317,9 @@ def notify(c, attempt, snapshot):
         except (FileNotFoundError, PermissionError):
             attempt.update("confirmed", return_state="not_sent")
             raise
-        matches = re.findall(r"Queued message ([\da-f-]{36}) for thread ([\da-f-]{36})\b", result.stdout)
-        ensure(len(matches) == 1 and matches[0][1] == target, "Uncertain return queue acknowledgment")
-        attempt.update("confirmed", return_state="queued", return_queue_id=str(UUID(matches[0][0])))
+        queue_id = chats.queue_ack(result.stdout, target)
+        ensure(queue_id, "Uncertain return queue acknowledgment")
+        attempt.update("confirmed", return_state="queued", return_queue_id=queue_id)
     history = Path(info["history"])
     c.wait_history(history, before["size"], message, timeout=VERIFY_WAIT, callback_id=key)
     _, after = check_origin(attempt, before)

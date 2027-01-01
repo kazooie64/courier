@@ -3,7 +3,6 @@ import hashlib
 import os
 from pathlib import Path
 import re
-from uuid import UUID
 
 import async_delivery as bg
 import chat_selection as chats
@@ -39,8 +38,7 @@ def configure(parser, args, seen):
 def claude_hint(explicit):
     hints = [x for x in (explicit, os.getenv("CLAUDE_SESSION_ID"), os.getenv("CLAUDE_CODE_SESSION_ID"))
              if x is not None]
-    ensure(len(set(hints)) == 1 and re.fullmatch("[0-9a-f-]{36}", hints[0])
-           and str(UUID(hints[0])) == hints[0] and UUID(hints[0]).int,
+    ensure(len(set(hints)) == 1 and chats.canonical_id(hints[0]),
            "Missing or conflicting Claude host session context")
     return hints[0]
 
