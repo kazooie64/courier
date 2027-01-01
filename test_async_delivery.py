@@ -414,6 +414,118 @@ class Background(unittest.TestCase):
         self.assertEqual(lock.read_text(), "other")
         self.run.assert_not_called()
 
+    def retrieved_parent(self):
+        self.submit()
+        self.work()
+        self.cli("--async-reply", self.key)
+        return self.key
+
+    def follow(self, parent):
+        self.options = ["--follow-up", parent, "--message", "I agree"]
+        preview = self.cli(*self.options, "--preview")
+        self.assertEqual(preview["recipient_title"], "Example")
+        self.assertEqual(preview["parent_id"], parent)
+        self.assertNotIn("private answer", json.dumps(preview))
+        self.run.reset_mock()
+        self.submit()
+        self.assertEqual(self.key, preview["request_id"])
+        self.assertEqual(self.job["summary"]["reply_to"], parent)
+        with self.assertRaisesRegex(c.Stop, "reserved"):
+            self.cli(*self.options, "--send")
+        self.work()
+        packet = json.loads(self.run.call_args_list[0].args[-1].splitlines()[-1])
+        self.assertEqual(packet["reply_to"], parent)
+        self.assertEqual(packet["body"], "I agree")
+        self.assertEqual(self.run.call_args_list[0].args[2], self.dest)
+        self.cli("--async-reply", self.key)
+        self.assertNotIn("Example", json.dumps(self.status()))
+        return self.key
+
+    def test_reverse_answers_and_follow_up_chain(self):
+        self.submit()
+        first = self.key, self.job, self.dest, self.claude
+        self.dest = str(uuid4())
+        self.claude = self.claude.with_name(self.dest + ".jsonl")
+        self.append(self.claude, dict(type="custom-title", sessionId=self.dest, customTitle="Second"),
+                    dict(type="user", sessionId=self.dest, cwd=str(self.project)))
+        self.options[3] = "Second"
+        self.retrieved_parent()
+        self.key, self.job, self.dest, self.claude = first
+        self.work()
+        self.cli("--async-reply", self.key)
+        self.append(self.history, dict(type="event_msg", payload=dict(type="task_started", turn_id="other")))
+        child = self.follow(self.key)
+        self.assertNotEqual(self.follow(child), child)
+
+    def refused_follow(self, key):
+        with patch.object(subprocess, "Popen") as spawn:
+            with self.assertRaises((d.Halt, c.Stop)):
+                self.cli("--follow-up", key, "--message", "I agree", "--send")
+            spawn.assert_not_called()
+
+    def test_no_retrieval_or_unconfirmed(self):
+        self.submit()
+        self.work()
+        self.refused_follow(self.key)
+        self.cli("--async-reply", self.key)
+        path = self.root / "attempts" / self.key / "status.json"
+        data = json.loads(path.read_text())
+        for k, v in [("state", "uncertain"), ("return_state", "queued"), ("receipt_id", "wrong"),
+                     ("confirmation", "wrong"), ("delivery", "queued"), ("reply_hash", "wrong"),
+                     ("started", []), ("receipt_hash", "wrong")]:
+            path.write_text(json.dumps(dict(data, **{k: v})))
+            self.refused_follow(self.key)
+
+    def test_parent_missing_binding(self):
+        key = self.retrieved_parent()
+        (self.root / "attempts" / key / "binding.json").unlink()
+        self.refused_follow(key)
+
+    def test_different_origin(self):
+        key = self.retrieved_parent()
+        other = str(uuid4())
+        self.add_origin(other)
+        os.environ["CODEX_THREAD_ID"] = other
+        self.refused_follow(key)
+
+    def test_reused_and_ambiguous_title(self):
+        key = self.retrieved_parent()
+        other = str(uuid4())
+        self.append(self.claude.with_name(other + ".jsonl"),
+                    dict(type="custom-title", sessionId=other, customTitle="Example"),
+                    dict(type="user", sessionId=other, cwd=str(self.project)))
+        self.refused_follow(key)
+        self.append(self.claude, dict(type="custom-title", sessionId=self.dest, customTitle="Renamed"))
+        self.refused_follow(key)
+
+    def test_parent_project_moved(self):
+        key = self.retrieved_parent()
+        alt = self.project.with_name("changed")
+        alt.mkdir()
+        dest = cs.folder(alt) / self.claude.name
+        dest.parent.mkdir()
+        dest.write_text(self.claude.read_text().replace("receiver", "changed"))
+        self.claude.unlink()
+        self.refused_follow(key)
+
+    def test_parent_evidence_changes_inside_worker(self):
+        parent = self.retrieved_parent()
+        self.run.reset_mock()
+        self.options = ["--follow-up", parent, "--message", "I agree"]
+        self.submit()
+        marker = self.root / "attempts" / parent / "retrieved"
+        c.check_auth.side_effect = lambda *_: marker.unlink()
+        with self.assertRaises(d.Halt):
+            self.work()
+        self.run.assert_not_called()
+
+    def test_follow_up_rejects_overrides_and_files(self):
+        key = self.retrieved_parent()
+        for flags in (["--title", "Other"], ["--file", "secret"], ["--follow-up", key],
+                      ["--project", str(self.project)], ["--request-id", "0"*24]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.cli("--follow-up", key, "--message", "yes", "--send", *flags)
+
     def test_worker_process_boundary(self):
         # Put doubles only in a disposable copy. The real foreground CLI launches
         # the real worker process and exits while its synthetic turn is blocked.

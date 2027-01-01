@@ -2,6 +2,7 @@
 import contextlib
 import datetime as dt
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -134,6 +135,11 @@ def store_reply(attempt, response):
         f.write(attempt.summary["destination_title"].encode("utf8"))
         f.flush()
         os.fsync(f.fileno())
+    with (attempt.path / "binding.json").open("x", encoding="utf8") as f:
+        json.dump(dict(scope=attempt.summary, record=attempt.selection.record,
+                       project_key=attempt.selection.project_key), f)
+        f.flush()
+        os.fsync(f.fileno())
     temporary = attempt.path / "answer.tmp"
     with temporary.open("xb") as f:
         f.write(response.encode("utf8"))
@@ -142,14 +148,15 @@ def store_reply(attempt, response):
     temporary.replace(attempt.path / "answer.txt")
 
 
-def answer(directory, key):
+def answer(directory, key, *, check_cwd=True):
     ensure(re.fullmatch("[a-f0-9]{24}", key), "Invalid ticket")
     path = directory / "attempts" / key
     data = journal._read_attempt(path)
     ensure(data.get("id") == key and data.get("return_id") == chats.thread_hint()
            and data.get("receipt_id") == key and data.get("reply_to") == key
            and data.get("delivery") == "receipt_verified", "No verified reply for this origin")
-    ensure(chats.project_path(Path.cwd()) == Path(data["origin_project"]), "Wrong origin project")
+    if check_cwd:
+        ensure(chats.project_path(Path.cwd()) == Path(data["origin_project"]), "Wrong origin project")
     origin(Path(data["origin_project"]), data["origin_snapshot"])
     response = plain(path / "answer.txt").read_bytes().decode("utf8")
     prefix = "REPLY " + key + " "
@@ -158,6 +165,76 @@ def answer(directory, key):
     title = plain(path / "source.txt").read_bytes().decode("utf8")
     ensure(journal.digest(title) == data.get("source_hash"), "Reply attribution changed")
     return title, response[len(prefix):].strip()
+
+
+def parent(directory, key, selection=None):
+    """Resolve only a retrieved, verified exchange in this exact originating chat."""
+    ensure(re.fullmatch("[0-9a-f]{24}", key), "Invalid parent ticket")
+    path = directory / "attempts" / key
+    try:
+        data = journal._read_attempt(path)
+        ensure(data.get("return_id") == chats.thread_hint() and data.get("id") == key
+               and data.get("state") == "confirmed" and data.get("confirmation") == key
+               and data.get("return_state") == "verified" and data.get("worker") == "done"
+               and data.get("return_queue_id") and data.get("claimed_at")
+               and data.get("started") and len(data["started"]) == 1
+               and data["started"][0]["provider"] == "claude",
+               "Parent is unavailable or not verified in this chat")
+        title, _ = answer(directory, key, check_cwd=selection is None)
+        binding = json.loads(plain(path / "binding.json").read_bytes())
+        scope = binding["scope"]
+        ensure(fingerprint(scope) == data["scope_hash"] == plain(path / "consumed").read_text()
+               and scope["async_delivery"] and scope["request_id"] == key
+               and scope["return_id"] == data["return_id"]
+               and scope["recipient"] == "claude" and scope["destination_title"] == title
+               and scope["endpoints"] == data["endpoints"]
+               and scope["recipient_pin"] == fingerprint([binding["record"], binding["project_key"]])
+               and plain(path / "retrieved").read_text() == retrieval_marker(data),
+               "Parent identity or retrieval changed")
+        info, _ = origin(Path(data["origin_project"]), data["origin_snapshot"])
+        ensure(origin_pin(info, data["origin_snapshot"]) == scope["origin_pin"],
+               "Parent origin changed")
+        if selection is not None:
+            ensure(scope["endpoints"] == {"claude": selection.session}
+                   and selection.project == Path(scope["project"])
+                   and list(selection.project_key) == binding["project_key"]
+                   and list(selection.record["identity"]) == binding["record"]["identity"]
+                   and selection.args.title == title, "Original Claude destination changed")
+            with plain(selection.path).open("rb") as stream:
+                prefix = stream.read(data["receipt_size"])
+            start = binding["record"]["size"]
+            ensure(len(prefix) == data["receipt_size"] > start
+                   and hashlib.sha256(prefix).hexdigest() == data["receipt_hash"]
+                   and hashlib.sha256(prefix[:start]).hexdigest() == binding["record"]["fingerprint"],
+                   "Original Claude receipt changed")
+            inputs = [row for row in chats.rows(prefix[start:]) if row.get("type") == "user"]
+            ensure(len(inputs) == 1, "Ambiguous parent receipt")
+            prompt = inputs[0]["message"]["content"]
+            if isinstance(prompt, list) and len(prompt) == 1:
+                prompt = prompt[0]["text"]
+            ensure(isinstance(prompt, str) and journal.digest(prompt) == data["started"][0]["prompt_hash"],
+                   "Parent prompt evidence changed")
+        return title, data["scope_hash"]
+    except (OSError, KeyError, ValueError, TypeError, sqlite3.Error) as error:
+        raise journal.Halt("Missing or invalid follow-up evidence for this chat") from error
+
+
+def retrieval_marker(data):
+    return fingerprint([data["id"], data["return_id"], data["scope_hash"], data["reply_hash"]])
+
+
+def mark_retrieved(directory, key):
+    path = directory / "attempts" / key
+    marker = retrieval_marker(journal._read_attempt(path))
+    target = path / "retrieved"
+    try:
+        with target.open("x", encoding="ascii") as f:
+            f.write(marker)
+            f.flush()
+            os.fsync(f.fileno())
+    except FileExistsError:
+        # Legacy markers remain readable but carry no follow-up authority.
+        ensure(plain(target).read_text() in ("", marker), "Invalid retrieval marker")
 
 
 def notice(key):
@@ -248,6 +325,8 @@ def worker(c, job):
             sys.argv.extend(["--project", job["project"]])
         if s["reply_to"]:
             sys.argv.extend(["--reply-to", s["reply_to"]])
+        if "parent_scope" in s:
+            sys.argv = ["courier.py", "--follow-up", s["reply_to"], "--stdin", "--send"]
         sys.stdin = io.StringIO(job["body"])
         c.main(pending=(attempt, job["origin"]))
         ensure(attempt.data["state"] == "confirmed", "No verified response")
