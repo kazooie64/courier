@@ -77,6 +77,8 @@ def submit(c, attempt, args, body, snapshot):
     summary = attempt.summary
     job = dict(summary=summary, origin=snapshot, body=body,
                project=str(args.project) if args.project else None)
+    if args.attachment:
+        job["attachment"] = args.attachment
     attempt.update("not_sent", worker="pending", return_state="pending",
                    return_id=summary["return_id"], origin_project=str(chats.project_path(Path.cwd())),
                    origin_snapshot=snapshot, source_hash=journal.digest(summary["destination_title"]),
@@ -328,7 +330,7 @@ def worker(c, job):
         if "parent_scope" in s:
             sys.argv = ["courier.py", "--follow-up", s["reply_to"], "--stdin", "--send"]
         sys.stdin = io.StringIO(job["body"])
-        c.main(pending=(attempt, job["origin"]))
+        c.main(pending=(attempt, job["origin"], job.get("attachment")))
         ensure(attempt.data["state"] == "confirmed", "No verified response")
         os.chdir(attempt.data["origin_project"])
         notify(c, attempt, job["origin"])

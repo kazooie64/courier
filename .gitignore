@@ -28,3 +28,4 @@
 !/skills/courier/agents/openai.yaml
 !/async_delivery.py
 !/test_async_delivery.py
+!/text_attachment.py
