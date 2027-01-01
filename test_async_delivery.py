@@ -1354,6 +1354,87 @@ courier.main()
             self.completed(self.local_process(self.bound(args)))
         self.assertEqual(self.status()["receipt_id"], self.key)
 
+    def stranded_receipt(self, returning=False, linked=False):
+        request = self.prepare_return() if returning else self.peer_args("codex")
+        self.mode = "ok" if linked else "unlinked"
+        with contextlib.chdir(self.project if returning else self.cwd):
+            proc = self.local_process(self.bound(request), "claude" if returning else "codex")
+            proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 0 if linked else 1)
+        journal = self.root / "attempts" / self.key / "status.json"
+        data = json.loads(journal.read_bytes())
+        self.assertEqual(data["delivery"], "receipt_verified")
+        if linked:
+            # Simulate interruption immediately after saving the linked reply.
+            data.pop("confirmation")
+            data["state"] = "uncertain"
+            journal.write_text(json.dumps(data))
+        sid = data["endpoints"]["codex"]
+        history = self.home / ".codex/sessions" / ("rollout-" + sid + ".jsonl")
+        args = ["--attempt-proof", self.key, "--project", str(self.cwd if returning else self.project)]
+        return args, journal, data, history
+
+    def reject_rewritten_reply(self, returning):
+        args, journal, data, history = self.stranded_receipt(returning)
+        original = journal.read_bytes()
+        self.assertRaises(c.Stop, self.cli, *args)
+        raw = history.read_bytes()
+        corrected = raw.replace(b"REPLY " + b"f"*24, b"REPLY " + self.key.encode())
+        self.assertNotEqual(raw, corrected)
+        history.write_bytes(corrected)
+        self.assertRaises(c.Stop, self.cli, *args)
+        self.assertEqual(journal.read_bytes(), original)
+
+    def test_proof_rewritten_peer(self):
+        self.reject_rewritten_reply(False)
+
+    def test_proof_rewritten_return(self):
+        self.reject_rewritten_reply(True)
+
+    def test_proof_receipt_boundary(self):
+        import hashlib
+        args, journal, data, history = self.stranded_receipt(linked=True)
+        raw = history.read_bytes()
+        self.append(history, dict(type="event_msg", payload=dict(type="task_started", turn_id="later")))
+        self.assertTrue(self.cli(*args)["linked_reply"])
+        earlier = raw[:raw.rfind(b"\n", 0, -1) + 1]
+        without_reply = {k: v for k, v in data.items() if k not in ("reply_hash", "reply_to")}
+        journal.write_text(json.dumps(without_reply))
+        self.assertTrue(self.cli(*args)["linked_reply"])
+        journal.write_text(json.dumps(dict(without_reply, receipt_size=len(earlier),
+                                           receipt_hash=hashlib.sha256(earlier).hexdigest())))
+        self.assertRaises(c.Stop, self.cli, *args)
+        for field in ("receipt_id", "receipt_size", "receipt_hash", "delivery", "queue_id",
+                      "reply_hash", "reply_to"):
+            with self.subTest(field=field):
+                journal.write_text(json.dumps({k: v for k, v in data.items() if k != field}))
+                self.assertRaises(c.Stop, self.cli, *args)
+        for field, value in (("receipt_id", "a"*24), ("receipt_size", True), ("receipt_size", len(raw)+10000),
+                             ("receipt_hash", "0"*64), ("delivery", "queued"), ("reply_hash", "a"*64),
+                             ("reply_to", "a"*24), ("queue_id", "bad"), ("confirmation", self.key)):
+            with self.subTest(field=field, value=value):
+                journal.write_text(json.dumps({**data, field: value}))
+                self.assertRaises(c.Stop, self.cli, *args)
+
+    def test_proof_return_later_append(self):
+        args, journal, data, history = self.stranded_receipt(returning=True, linked=True)
+        self.append(history, dict(type="event_msg", payload=dict(type="task_started", turn_id="later")))
+        self.assertTrue(self.cli(*args)["linked_reply"])
+
+        (journal.parent / "answer.txt").write_bytes(b"conflicting answer")
+        self.assertRaises(c.Stop, self.cli, *args)
+
+    def test_proof_queued_without_receipt(self):
+        args, journal, data, history = self.stranded_receipt(linked=True)
+        for field in ("receipt_size", "receipt_id", "receipt_hash", "reply_to", "reply_hash"):
+            del data[field]
+        data["delivery"] = "queued"
+        journal.write_text(json.dumps(data))
+        self.assertTrue(self.cli(*args)["linked_reply"])
+        del data["queue_id"]
+        journal.write_text(json.dumps(data))
+        self.assertRaises(c.Stop, self.cli, *args)
+
     def test_read_only_peer_proof(self):
         send = self.bound(self.peer_args("codex"))
         self.mode = "extra"
@@ -1537,7 +1618,7 @@ def run(cli, action, *args):
     if os.getenv("MODE") == "timeout":
         raise TimeoutError
     sid = c._active.selection.session
-    reply = "REPLY " + c._active.id + " offline"
+    reply = "REPLY " + ("f"*24 if os.getenv("MODE") == "unlinked" else c._active.id) + " offline"
     if cli == "claude":
         assert action == "--resume" and args[0] == sid
         rows = [dict(type="user", sessionId=sid, cwd=os.getcwd(),

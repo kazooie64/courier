@@ -74,7 +74,7 @@ For an uncertain local Codex peer message or return, run this private diagnostic
 python -B courier.py --attempt-proof $ticket --project $receiverProject
 ```
 
-This reads local evidence without calling providers. It checks the recorded recipient, exact prompt digest, single queued input, completed turn and linked answer. New local sends save private pre-dispatch scope and transcript metadata in the attempt's `dispatch.json`. Older attempts lacking that snapshot can show a history match with `snapshot_verified=false`. Keep these files private. The report covers chat evidence only. It cannot recover a missing queue ID, verify file retrieval, change the journal, clear a lock or resend. Preserve the original ticket and lock for review even on a match.
+This reads local evidence without calling providers. It checks the recorded recipient, exact prompt digest, single queued input, completed turn and linked answer. When a receipt exists, the report verifies its ticket, byte count and SHA-256 against the original history prefix. Later turns cannot complete or repair that receipt. Incomplete or conflicting evidence stops verification. New local sends save private pre-dispatch scope and transcript metadata in the attempt's `dispatch.json`. Older attempts lacking that snapshot can show a history match with `snapshot_verified=false`. Keep these files private. The report covers chat evidence only. It cannot recover a missing queue ID, verify file retrieval, change the journal, clear a lock or resend. Preserve the original ticket and lock for review even on a match.
 
 ## Ask in the background
 

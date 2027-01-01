@@ -1,5 +1,6 @@
 """Exchange messages and work orders between existing Claude Code and Codex sessions."""
 import argparse
+import contextlib
 import async_delivery
 import chat_selection
 import title_selection
@@ -9,6 +10,7 @@ import local_routes
 import dispatch_attempt
 import datetime
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -330,7 +332,7 @@ def wait_history(history, offset, prompt, timeout=120, *, callback_id=None, offl
     turn = None
     user_count = 0
     matched = False
-    with history.open("rb") as stream:
+    with (contextlib.nullcontext(history) if offline else history.open("rb")) as stream:
         stream.seek(offset)
         while time.monotonic() < deadline:
             position = stream.tell()
@@ -374,6 +376,40 @@ def wait_history(history, offset, prompt, timeout=120, *, callback_id=None, offl
 
 
 
+def proof_history(path, data, offset, current):
+    """Match only bytes covered by the original receipt, when one exists."""
+    fields = {"receipt_id", "receipt_size", "receipt_hash"}
+    replies = {"reply_hash", "reply_to"}
+    recorded = data.get("delivery") == "receipt_verified"
+    has_reply = bool(replies & data.keys())
+    require("confirmation" not in data and "stopped_before_launch" not in data
+            and (fields & data.keys()) == (fields if recorded else set())
+            and (not has_reply or (recorded and replies <= data.keys()))
+            and (("delivery" not in data and "queue_id" not in data)
+                 or (data.get("delivery") in ("queued", "receipt_verified")
+                     and chat_selection.canonical_id(data.get("queue_id")))),
+            "Partial or conflicting receipt evidence")
+    end = data["receipt_size"] if recorded else current["size"]
+    expected = data["receipt_hash"] if recorded else current["fingerprint"]
+    require((not recorded or data["receipt_id"] == data["id"])
+            and type(end) is int and 0 <= offset < end <= current["size"],
+            "Invalid receipt identity or size")
+    # Hash the entire prefix while retaining only the candidate turn range.
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        remaining = offset
+        while remaining:
+            chunk = stream.read(min(1048576, remaining))
+            require(chunk, "Truncated history")
+            digest.update(chunk)
+            remaining -= len(chunk)
+        segment = stream.read(end - offset)
+    digest.update(segment)
+    require(len(segment) == end - offset and segment.endswith(b"\n")
+            and digest.hexdigest() == expected, "Changed receipt history")
+    return io.BytesIO(segment)
+
+
 def attempt_proof(directory, key, project):
     """Report only receiver history evidence. Never reconcile a journal or lock."""
     root = verified_copy.folder(directory, "attempts", key)
@@ -381,7 +417,6 @@ def attempt_proof(directory, key, project):
     sid = data["endpoints"].get("codex")
     require(data["id"] == key and data["state"] == "uncertain"
             and data.get("claimed_at") and data["endpoints"] == {"codex": sid}
-            and ("queue_id" not in data or chat_selection.canonical_id(data["queue_id"]))
             and (data.get("peer") or data.get("copy"))
             and len(data["started"]) == 1 and data["started"][0]["provider"] == "codex"
             and title_selection.plain(root / "consumed").read_text() == data["scope_hash"],
@@ -406,8 +441,7 @@ def attempt_proof(directory, key, project):
         offset = initial["size"]
     digest = data["started"][0]["prompt_hash"]
     prompt = None
-    with path.open("rb") as stream:
-        stream.seek(offset)
+    with proof_history(path, data, offset, before) as stream:
         for line in stream:
             row = json.loads(line)
             item = row.get("payload", {})
@@ -417,17 +451,21 @@ def attempt_proof(directory, key, project):
                 if part.get("type") == "input_text" and dispatch_attempt.digest(part["text"]) == digest:
                     require(prompt is None, "Duplicate input evidence")
                     prompt = part["text"]
-    require(prompt, "Missing original input")
+        require(prompt, "Missing original input")
+        answer = wait_history(stream, 0, prompt, timeout=5, offline=True)
     packet = json.loads(prompt.rsplit("\n", 1)[-1])
     require(packet["id"] == key and packet["recipient"] == "codex"
             and packet["sender_provider"] == ("codex" if data.get("peer") else "claude"),
             "Unexpected input identity")
-    answer = wait_history(path, offset, prompt, timeout=5, offline=True)
     prefix = f"REPLY {key} "
     reply_hash = dispatch_attempt.digest(answer)
     require(answer.startswith(prefix) and 0 < len(answer[len(prefix):].strip()) <= 4000
             and data.get("reply_hash", reply_hash) == reply_hash
             and data.get("reply_to", key) == key, "Missing or conflicting linked reply")
+    saved_answer = root / "answer.txt"
+    if saved_answer.exists() or saved_answer.is_symlink():
+        require(title_selection.plain(saved_answer).read_bytes() == answer.encode("utf8"),
+                "Stored answer conflicts with history")
     require(async_delivery.codex_identity(sid, project) == (info, before)
             and dispatch_attempt._read_attempt(root) == data, "Evidence changed during inspection")
     log("attempt_proof", id=key, state="uncertain", history_match=True, linked_reply=True,
