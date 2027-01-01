@@ -609,6 +609,7 @@ def valid_route_name(name):
 def main(*, pending=None):
     global _active
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--follow-up", help="Reply by verified parent ticket from this Codex chat")
     parser.add_argument("--async", dest="background", action="store_true",
                         help="Direct Codex to Claude message with a background reply notification")
     parser.add_argument("--async-reply", help="Retrieve a verified private answer in the originating chat")
@@ -639,7 +640,7 @@ def main(*, pending=None):
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--message", help="Plain text to send")
     inputs.add_argument("--file", type=Path, help="UTF-8 text file to send")
-    inputs.add_argument("--stdin", action="store_true", help="Read text on stdin")
+    inputs.add_argument("--stdin", action="store_true", help="Read strict UTF-8 from a pipe or text from the console")
     parser.add_argument("--execute", type=UUID, help="Execute one work order with this stable UUID")
     parser.add_argument("--format", choices=["md", "txt", "json", "code"], help="Result format")
     parser.add_argument("--require", action="append", default=[], help="Required text or JSON key")
@@ -657,18 +658,24 @@ def main(*, pending=None):
     args = parser.parse_args()
     directory = Path.home() / ".courier"
     selection = None
+    if args.follow_up is not None:
+        if (seen - {"--follow-up", "--message", "--stdin", "--preview", "--send"}
+                or not (args.preview ^ args.send) or not (args.stdin or args.message is not None)):
+            parser.error("Use --follow-up ID with --message or --stdin and --preview or --send")
+        args.title, parent_scope = async_delivery.parent(directory, args.follow_up)
+        args.to, args.background, args.reply_to = "claude", True, args.follow_up
     named = args.to is not None or args.title is not None
     if args.async_reply is not None:
         if seen != {"--async-reply"}:
             parser.error("Use --async-reply ID alone")
         title, body = async_delivery.answer(directory, args.async_reply)
         log("private_reply", reply_to=args.async_reply, untrusted=True, recipient_title=title, body=body)
-        (directory / "attempts" / args.async_reply / "retrieved").touch(mode=0o600)
+        async_delivery.mark_retrieved(directory, args.async_reply)
         return
     if args.background and (not named or args.to != "claude" or args.kind != "message"):
         parser.error("--async supports only named text messages to Claude")
     if named:
-        allowed = {"--to", "--title", "--project", "--message", "--stdin", "--file", "--kind",
+        allowed = {"--follow-up", "--to", "--title", "--project", "--message", "--stdin", "--file", "--kind",
                    "--send", "--preview", "--request-id", "--reply-to", "--async"}
         if (seen - allowed or not args.to or not args.title or not args.title.strip()
                 or not (args.preview ^ args.send)
@@ -742,7 +749,19 @@ def main(*, pending=None):
         with args.file.open(encoding="utf-8-sig") as file:
             body = file.read(4001)
     if args.stdin:
-        body = sys.stdin.read(4001)
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is None or sys.stdin.isatty():
+            # The worker supplies Unicode StringIO. Let the console decode itself.
+            body = sys.stdin.read(4001)
+        else:
+            # Preserve CR/LF exactly. Bound even a pipe that never reaches EOF.
+            raw = stream.read(4000 * 4 + 3 + 1)
+            if len(raw) > 4000 * 4 + 3:
+                parser.error("Provide at most 4000 text characters")
+            try:
+                body = raw.decode("utf-8-sig", errors="strict")
+            except UnicodeDecodeError:
+                parser.error("Piped --stdin requires valid UTF-8")
     if args.origin:
         if not body or not body.strip() or len(body) > 4000 or "\x00" in body:
             parser.error("Provide 1-4000 characters via --message, --file or --stdin")
@@ -778,6 +797,10 @@ def main(*, pending=None):
         key = summary["request_id"]
         if args.background:
             snapshot = async_delivery.plan(summary, selection, pending[1] if pending else None)
+        if args.follow_up:
+            require(async_delivery.parent(directory, args.follow_up, selection)[1] == parent_scope,
+                    "Parent changed during selection")
+            summary["parent_scope"] = parent_scope
         if pending:
             attempt = pending[0]
             # The originating thread may have been renamed since submission.
@@ -795,6 +818,10 @@ def main(*, pending=None):
         summary["binding"] = dispatch_attempt.digest(selection.binding + json.dumps(summary, sort_keys=True))
         require((args.preview and args.binding is None) or args.binding == summary["binding"],
                 "Missing or stale --binding. Review the current preview")
+    if args.preview and args.follow_up:
+        log("follow_up_preview", parent_id=args.follow_up, recipient_title=args.title,
+            request_id=key, payload_sha256=summary["payload_sha256"], untrusted=True)
+        return
     if args.preview:
         log("preview", **{k: v for k, v in summary.items() if k != "destination_title"})
         return
@@ -802,6 +829,9 @@ def main(*, pending=None):
     def recheck():
         if args.background:
             async_delivery.check_origin(attempt, snapshot)
+        if args.follow_up:
+            require(async_delivery.parent(directory, args.follow_up, selection)[1] == parent_scope,
+                    "Parent changed before dispatch")
         if selection:
             selection.check()
         if named and args.to == "codex" and hasattr(attempt, "receiver_state"):

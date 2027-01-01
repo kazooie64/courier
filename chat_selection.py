@@ -221,4 +221,5 @@ class Selection:
         ensure(msg.get("role") == "user" and
                (content == prompt or content == [{"type": "text", "text": prompt}]),
                "Receiver input did not match")
-        attempt.update("uncertain", delivery="receipt_verified", receipt_id=attempt.id)
+        attempt.update("uncertain", delivery="receipt_verified", receipt_id=attempt.id,
+                       receipt_size=len(data), receipt_hash=hashlib.sha256(data).hexdigest())

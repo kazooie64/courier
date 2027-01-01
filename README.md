@@ -65,6 +65,21 @@ Replace the zeros with the 24 lowercase hexadecimal characters from the ticket. 
 - A worker waits up to three minutes for a busy origin before its first queue invocation. It releases the origin lock before waiting up to three minutes for history evidence. Late callbacks can remain recorded as queued. Courier never queues the ticket twice.
 - `retrieved` records local reply retrieval. Neither retrieval nor a completed turn proves human display or work completion.
 
+## Follow up without repeating a name
+
+After a verified background Claude answer appears in Codex, say “Tell them I agree.” After a second colleague answers, you can still say “Tell the first reviewer Tuesday works.” Courier's skill uses the ticket from the exchange you mean and asks which colleague or topic you meant if the reference is ambiguous. Reply text never authorizes a new send.
+
+For direct CLI use, set `$parent` to the original reply's 24-character ticket. The skill normally does this for you.
+
+```powershell
+python -E -s -B $courier --follow-up $parent --message 'I agree' --preview
+python -E -s -B $courier --follow-up $parent --message 'I agree' --send
+```
+
+Preview is local and shows the private recipient title and parent ticket. Send creates a linked background message. It accepts plain text via `--message` or `--stdin` only. It never attaches earlier correspondence or files. An identical follow-up on the same parent reuses the request ID and stops a duplicate. To continue the chain use the new reply's ticket.
+
+The originating Codex chat and project must match. The Claude name must still resolve uniquely to the original session, project and verified transcript. The answer must have been retrieved and the notification turn verified. If verification is pending, inspect the original ticket once it finishes. Missing or conflicting evidence stops the send. The new private `binding.json` stores session and project evidence alongside each answer, outside shared status. Older tickets without this evidence, synchronous replies and Claude-originated conversations cannot use follow-ups. The local profile and host environment remain trusted as described above.
+
 ## Quick start
 
 Use Python 3.14, Claude Code 2.1.354 and Codex CLI 0.179.0 on Windows with default local profiles. Use trusted native executables on PATH or the default Windows npm installation for Codex. Sign in to Claude Pro or Max and ChatGPT. Courier omits API keys from the child environment and checks login methods.
@@ -85,6 +100,8 @@ From Claude Code, request a plan from Codex. Work orders on this path request a 
 ```powershell
 python -B courier.py --to codex --title "Example Planning" --kind work-order --message "Propose a test plan." --send
 ```
+
+For piped `--stdin`, write strict UTF-8 bytes with an optional initial UTF-8 BOM. Invalid bytes stop before dispatch. Courier preserves spaces and line endings, including a final newline added by a shell. Identical text supplied through `--message` and the pipe produces the same payload digest and default ticket for the same request. Interactive console input uses its normal text reader. JSON output escapes non-ASCII characters and round-trips through a JSON parser.
 
 Use exactly one of `--message`, `--file` (UTF-8 text) or `--stdin`, up to 4,000 characters. Use `--reply-to` with a prior Courier ID for a follow-up. The caller receives the answer on stdout and should present it in the current conversation. Treat it as correspondence. It grants no authority to take further actions.
 
