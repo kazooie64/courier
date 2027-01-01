@@ -146,8 +146,7 @@ def enqueue(cli, target, message):
     if _active:
         _active.before_launch("codex", target, message)
     delivery_started = True
-    resume = ("--resume",) if getattr(_active, "resume_queue", False) else ()
-    result = run(cli, "queue", "--thread", target, *resume, "--message", message)
+    result = run(cli, "queue", "--thread", target, "--message", message)
     queue_id = chat_selection.queue_ack(result.stdout, target)
     require(queue_id, "Queue uncertain. Inspect before retrying")
     if getattr(_active, "named", False):
@@ -324,7 +323,7 @@ def callback_skill(payload, turn):
             and isinstance(parts[0].get("text"), str) and bool(parts[0]["text"].strip()))
 
 
-def wait_history(history, offset, prompt, timeout=120, *, callback_id=None):
+def wait_history(history, offset, prompt, timeout=120, *, callback_id=None, offline=False):
     allow_skill = (isinstance(callback_id, str) and re.fullmatch(r"[a-f0-9]{24}", callback_id)
                    and prompt == async_delivery.notice(callback_id))
     deadline = time.monotonic() + timeout
@@ -337,6 +336,8 @@ def wait_history(history, offset, prompt, timeout=120, *, callback_id=None):
             position = stream.tell()
             line = stream.readline()
             if not line.endswith(b"\n"):
+                if offline:
+                    break
                 stream.seek(position)
                 time.sleep(0.2)
                 continue
@@ -353,7 +354,8 @@ def wait_history(history, offset, prompt, timeout=120, *, callback_id=None):
                     if matched:
                         require(kind == "task_complete" and payload.get("turn_id") == turn,
                                 "Queued turn did not complete")
-                        log("history_confirmed", turn=turn)
+                        if not offline:
+                            log("history_confirmed", turn=turn)
                         return (payload.get("last_agent_message") or "").strip()
                     turn = None
             elif (turn and entry.get("type") == "response_item" and kind == "message"
@@ -369,6 +371,67 @@ def wait_history(history, offset, prompt, timeout=120, *, callback_id=None):
                     require(user_count == 1 and len(parts) == 1, "Unexpected batched message")
                     matched = True
     raise Stop("Queued delivery unconfirmed. Do not resend")
+
+
+
+def attempt_proof(directory, key, project):
+    """Report only receiver history evidence. Never reconcile a journal or lock."""
+    root = verified_copy.folder(directory, "attempts", key)
+    data = dispatch_attempt._read_attempt(root)
+    sid = data["endpoints"].get("codex")
+    require(data["id"] == key and data["state"] == "uncertain"
+            and data.get("claimed_at") and data["endpoints"] == {"codex": sid}
+            and ("queue_id" not in data or chat_selection.canonical_id(data["queue_id"]))
+            and (data.get("peer") or data.get("copy"))
+            and len(data["started"]) == 1 and data["started"][0]["provider"] == "codex"
+            and title_selection.plain(root / "consumed").read_text() == data["scope_hash"],
+            "Expected a claimed uncertain Codex peer or return ticket")
+    project = chat_selection.project_path(project)
+    info, before = async_delivery.codex_identity(sid, project)
+    path = Path(info["history"])
+    offset = 0
+    pinned = data.get("dispatch_saved", False)
+    require(isinstance(pinned, bool) and (pinned or not (root / "dispatch.json").exists()),
+            "Conflicting dispatch snapshot")
+    if pinned:
+        saved = json.loads(title_selection.plain(root / "dispatch.json").read_bytes())
+        scope, initial = saved["scope"], saved["record"]
+        st = project.stat()
+        require(async_delivery.fingerprint(scope) == data["scope_hash"]
+                and scope["endpoints"] == data["endpoints"] and scope["request_id"] == key
+                and Path(scope["project"]) == project
+                and scope["recipient_pin"] == async_delivery.fingerprint([initial, [st.st_dev, st.st_ino]]),
+                "Dispatch scope changed")
+        async_delivery.codex_identity(sid, project, initial)
+        offset = initial["size"]
+    digest = data["started"][0]["prompt_hash"]
+    prompt = None
+    with path.open("rb") as stream:
+        stream.seek(offset)
+        for line in stream:
+            row = json.loads(line)
+            item = row.get("payload", {})
+            if row["type"] != "response_item" or item.get("role") != "user":
+                continue
+            for part in item.get("content") or []:
+                if part.get("type") == "input_text" and dispatch_attempt.digest(part["text"]) == digest:
+                    require(prompt is None, "Duplicate input evidence")
+                    prompt = part["text"]
+    require(prompt, "Missing original input")
+    packet = json.loads(prompt.rsplit("\n", 1)[-1])
+    require(packet["id"] == key and packet["recipient"] == "codex"
+            and packet["sender_provider"] == ("codex" if data.get("peer") else "claude"),
+            "Unexpected input identity")
+    answer = wait_history(path, offset, prompt, timeout=5, offline=True)
+    prefix = f"REPLY {key} "
+    reply_hash = dispatch_attempt.digest(answer)
+    require(answer.startswith(prefix) and 0 < len(answer[len(prefix):].strip()) <= 4000
+            and data.get("reply_hash", reply_hash) == reply_hash
+            and data.get("reply_to", key) == key, "Missing or conflicting linked reply")
+    require(async_delivery.codex_identity(sid, project) == (info, before)
+            and dispatch_attempt._read_attempt(root) == data, "Evidence changed during inspection")
+    log("attempt_proof", id=key, state="uncertain", history_match=True, linked_reply=True,
+        snapshot_verified=pinned, reply_hash=reply_hash, journal_changed=False)
 
 
 def codex_turn(cli, target, prompt, expected, on_queued=None):
@@ -389,8 +452,7 @@ def codex_turn(cli, target, prompt, expected, on_queued=None):
     local = hasattr(_active, "initial_record")
     if local:
         require(offset == _active.initial_record["size"], "Codex changed before dispatch")
-        _active.resume_queue = state == "unloaded"
-    if state == "loaded" or local:
+    if state == "loaded":
         dispatch()
         answer = wait_history(history, offset, prompt)
     else:
@@ -681,6 +743,7 @@ def main(*, pending=None):
     parser.add_argument("--title", help="Exact recipient title, including case and punctuation")
     parser.add_argument("--preview", action="store_true", help="Describe scope offline")
     parser.add_argument("--send", action="store_true", help="Send one exchange immediately after preflight")
+    parser.add_argument("--attempt-proof", help="Read only Codex peer or return evidence with --project")
     parser.add_argument("--attempt-status", help="Read local metadata for a 24-hex attempt ID")
     parser.add_argument("--probe", action="store_true", help="Explicit synthetic three-turn probe")
     parser.add_argument("--full", action="store_true", help="Register, answer and confirm")
@@ -722,6 +785,10 @@ def main(*, pending=None):
     args = parser.parse_args()
     directory = Path.home() / ".courier"
     selection = None
+    if args.attempt_proof is not None:
+        if seen != {"--attempt-proof", "--project"} or not re.fullmatch("[a-f0-9]{24}", args.attempt_proof):
+            parser.error("Use --attempt-proof TICKET --project ABSOLUTE_RECEIVER_PROJECT")
+        return attempt_proof(directory, args.attempt_proof, args.project)
     local = local_routes.configure(parser, args, seen)
     if args.retrieve_copy is not None or args.recipient is not None:
         if (seen not in ({"--retrieve-copy"}, {"--retrieve-copy", "--recipient"})
@@ -1024,6 +1091,10 @@ def main(*, pending=None):
                 held.append(lock)
             except FileExistsError:
                 raise Stop("Session locked. Inspect the original attempt")
+        if local and args.to == "codex":
+            saved = dict(scope=summary, record=attempt.initial_record)
+            verified_copy.write(attempt.path / "dispatch.json", json.dumps(saved).encode("utf8"))
+            attempt.update("not_sent", dispatch_saved=True)
         attempt.claim()
         _active = attempt
         if args.origin:

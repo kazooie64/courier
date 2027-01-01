@@ -95,7 +95,7 @@ class Titles(unittest.TestCase):
                     user("date", internal_chat_message_metadata_passthrough=labels),
                     user(prompt), *([user("extra")] if self.mode == "batch" else []),
                     event("task_complete", last_agent_message=answer))
-        return Mock(stdout=f"Queued message {uuid4()} for thread {self.sid}")
+        return Mock(stdout=f"Queued message {uuid4()} for thread {self.sid}" + getattr(self, "suffix", ""))
 
     def invoke(self, dest, *options, mode="--send", title=None):
         args = ["courier.py", "--to", dest, "--title", title or self.title,
@@ -133,6 +133,14 @@ class Titles(unittest.TestCase):
         self.success("claude")
         self.state.assert_not_called()
         self.assertFalse((self.home / ".codex").exists())
+
+    def test_period_codex(self):
+        self.suffix = "."
+        self.test_to_codex_no_sender()
+
+    def test_period_cold_codex(self):
+        self.suffix = "."
+        self.test_cold_codex()
 
     def test_to_codex_no_sender(self):
         self.path = self.codex()

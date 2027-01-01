@@ -26,7 +26,8 @@ def canonical_id(value):
 
 
 def queue_ack(output, target):
-    match = re.fullmatch(r"Queued message (\S+) for thread (\S+)", output.strip())
+    # Codex 0.179.0 ends the acknowledgment with a period. Keep older output valid.
+    match = re.fullmatch(r"Queued message (\S+) for thread (\S+)", output.strip().removesuffix("."))
     if match and canonical_id(match[1]) and canonical_id(target) and match[2] == target:
         return match[1]
     return None

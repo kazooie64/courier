@@ -183,7 +183,8 @@ class Background(unittest.TestCase):
                         dict(type="event_msg", payload=dict(type="task_complete", turn_id="T")))
         target = self.cid if self.mode != "bad_ack" else str(uuid4())
         queue_id = "00000000-0000-0000-0000-000000000000" if self.mode == "nil_ack" else uuid4()
-        return Mock(stdout=f"Queued message {queue_id} for thread {target}")
+        suffix = getattr(self, "suffix", "")
+        return Mock(stdout=f"Queued message {queue_id} for thread {target}" + suffix)
 
     def test_scoped_return_after_topic_change(self):
         self.submit()
@@ -1297,6 +1298,96 @@ courier.main()
             self.assertRaises(d.Halt, self.cli, *send)
         self.run.assert_not_called()
 
+    def test_period_callback(self):
+        self.suffix = "."
+        self.submit()
+        self.work()
+        self.assertEqual(self.status()["return_state"], "verified")
+        self.assertEqual(self.calls.count("queue"), 1)
+
+    def test_period_peer(self):
+        self.mode = "period"
+        self.test_peer_codex_and_self_send()
+
+    def test_period_cold_peer(self):
+        self.mode = "cold-period"
+        self.completed(self.local_process(self.bound(self.peer_args("codex")), "codex"))
+        self.assertEqual(self.status()["receipt_id"], self.key)
+
+    def test_period_return(self):
+        args = self.prepare_return()
+        self.mode = "period"
+        with contextlib.chdir(self.project):
+            self.completed(self.local_process(self.bound(args)))
+        self.assertEqual(Path(self.cli("--retrieve-copy", self.key)["path"]).read_bytes(), self.revised.read_bytes())
+
+    def test_legacy_return_proof(self):
+        args = self.prepare_return()
+        self.mode = "extra"
+        with contextlib.chdir(self.project):
+            proc = self.local_process(self.bound(args))
+            proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 1)
+        root = self.root / "attempts" / self.key
+        (root / "dispatch.json").unlink()
+        record = json.loads((root / "status.json").read_bytes())
+        del record["dispatch_saved"]
+        (root / "status.json").write_text(json.dumps(record))
+        result = self.cli("--attempt-proof", self.key, "--project", str(self.cwd))
+        self.assertEqual(result["state"], "uncertain")
+        self.assertTrue(result["linked_reply"])
+        self.assertFalse(result["snapshot_verified"])
+        self.assertEqual((self.root / (self.cid + ".lock")).read_text(), self.key)
+        self.assertNotIn("queue_id", self.status())
+
+    def test_cold_return_ack(self):
+        args = self.prepare_return()
+        self.mode = "cold"
+        with contextlib.chdir(self.project):
+            self.completed(self.local_process(self.bound(args)))
+        self.assertEqual(self.status()["receipt_id"], self.key)
+
+    def test_period_cold_return_ack(self):
+        args = self.prepare_return()
+        self.mode = "cold-period"
+        with contextlib.chdir(self.project):
+            self.completed(self.local_process(self.bound(args)))
+        self.assertEqual(self.status()["receipt_id"], self.key)
+
+    def test_read_only_peer_proof(self):
+        send = self.bound(self.peer_args("codex"))
+        self.mode = "extra"
+        proc = self.local_process(send, "codex")
+        proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 1)
+        root = self.root / "attempts" / self.key
+        args = ["--attempt-proof", self.key, "--project", str(self.project)]
+        def snapshot():
+            return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        before = snapshot()
+        self.assertTrue(self.cli(*args)["snapshot_verified"])
+        self.assertEqual(snapshot(), before)
+        self.assertNotIn("queue_id", self.status())
+        record = json.loads((root / "status.json").read_bytes())
+        (root / "dispatch.json").unlink()
+        self.assertRaises(d.Halt, self.cli, *args)
+        del record["dispatch_saved"]
+        (root / "status.json").write_text(json.dumps(record))
+        before = snapshot()
+        proof = self.cli(*args)
+        self.assertTrue(proof["linked_reply"])
+        self.assertFalse(proof["snapshot_verified"])
+        self.assertNotIn("private greeting", str(proof))
+        self.assertEqual(snapshot(), before)
+        sid = record["endpoints"]["codex"]
+        path = self.home / ".codex/sessions" / ("rollout-" + sid + ".jsonl")
+        raw = path.read_bytes()
+        path.write_bytes(raw.replace(b"REPLY ", b"OTHER "))
+        self.assertRaises(c.Stop, self.cli, *args)
+        path.write_bytes(raw + raw)
+        self.assertRaises(c.Stop, self.cli, *args)
+        self.run.assert_not_called()
+
     def test_peer_nil_queue_ack_is_uncertain(self):
         send = self.bound(self.peer_args("codex"))
         self.mode = "nil_ack"
@@ -1314,6 +1405,10 @@ courier.main()
         nil = "00000000-0000-0000-0000-000000000000"
         line = f"Queued message {valid} for thread {self.cid}"
         self.assertEqual(cs.queue_ack(line + "\r\n", self.cid), valid)
+        self.assertEqual(cs.queue_ack(line + ".\r\n", self.cid), valid)
+        for bad in (line + "..", line + ". extra", line + ".\n" + line,
+                    line.replace(valid, nil) + ".", line.replace(self.cid, str(uuid4())) + "."):
+            self.assertIsNone(cs.queue_ack(bad, self.cid))
         for bad in (nil, "bad", valid.replace("-", ""), "ABCDEF00-1234-4321-8555-0123456789AB"):
             self.assertIsNone(cs.queue_ack(line.replace(valid, bad), self.cid))
             self.assertIsNone(cs.queue_ack(line.replace(self.cid, bad), bad))
@@ -1450,7 +1545,7 @@ def run(cli, action, *args):
         result = json.dumps(dict(session_id=sid, subtype="success", result=reply))
     else:
         assert action == "queue" and args[1] == sid
-        assert ("--resume" in args) == (os.getenv("MODE") == "cold")
+        assert "--resume" not in args
         rows = [dict(type="event_msg", payload=dict(type="task_started", turn_id="R",
                      turn_attribution=dict(turn_trigger="queue"))),
                 dict(type="response_item", payload=dict(type="message", role="user",
@@ -1459,14 +1554,25 @@ def run(cli, action, *args):
                      last_agent_message=reply))]
         queue_id = "00000000-0000-0000-0000-000000000000" if os.getenv("MODE") == "nil_ack" else uuid4()
         result = f"Queued message {queue_id} for thread {sid}"
+        if "period" in os.getenv("MODE"):
+            result += "."
+        if os.getenv("MODE") == "extra":
+            result += ".."
     with c._active.selection.path.open("a") as stream:
         for row in rows:
             stream.write(json.dumps(row) + "\n")
     return SimpleNamespace(stdout=result)
 
+def wake(cli, target, dispatch, expected):
+    assert os.getenv("MODE").startswith("cold")
+    dispatch()
+    return "REPLY " + c._active.id + " offline"
+
+
+c.wake = wake
 c.binary = binary
 c.claude_state = lambda *_: "unloaded"
-c.codex_state = lambda *_: ("unloaded" if os.getenv("MODE") == "cold" else "loaded", c._active.selection.path)
+c.codex_state = lambda *_: ("unloaded" if os.getenv("MODE").startswith("cold") else "loaded", c._active.selection.path)
 c.run = run
 c.check_auth = c.check_queue = lambda *_: None
 c.main()
