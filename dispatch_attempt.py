@@ -76,7 +76,7 @@ def inspect(directory, key):
     data = _read_attempt(directory / "attempts" / key)
     if "return_id" in data:
         data["retrieved"] = (directory / "attempts" / key / "retrieved").is_file()
-    result = {k: data[k] for k in ("copy", "copy_state", "worker", "worker_error", "return_id", "return_state",
+    result = {k: data[k] for k in ("peer", "denied", "copy", "copy_state", "worker", "worker_error", "return_id", "return_state",
                                 "return_queue_id", "retrieved", "id", "state", "updated_at", "scope_hash", "expires",
                                 "claimed_at", "stopped_before_launch", "started", "reply_to", "reply_hash",
                                 "sender", "sender_provider", "reply_destination",
@@ -102,6 +102,8 @@ class Attempt:
         self.expires = now() + dt.timedelta(seconds=TTL)
         self.data = dict(id=self.id, scope_hash=self.key, expires=self.expires.isoformat(),
                          started=[], endpoints=summary["endpoints"])
+        if summary.get("peer"):
+            self.data["peer"] = True
         if "sender_provider" in summary:
             self.data.update(sender=summary["sender"], sender_provider=summary["sender_provider"],
                              reply_destination=summary["reply_destination"])
@@ -144,7 +146,7 @@ class Attempt:
             # Direct callers have only a Claude endpoint. Older paired records retain both.
             endpoints = prior["endpoints"]
             provider = prior.get("sender_provider")
-            expected = {"claude", "codex"} - {provider}
+            expected = {provider} if prior.get("peer") else {"claude", "codex"} - {provider}
             if set(endpoints) != expected or not all(endpoints.values()):
                 raise Halt("Incomplete prior attempt. Inspect before sending")
             if any(endpoints.get(k) == value for k, value in self.data["endpoints"].items()):
