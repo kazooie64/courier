@@ -8,7 +8,7 @@ Send a message or a work order between two existing Claude Code and Codex sessio
 
 [Department handoffs](HANDOFF.md) add private name and alias routing, local text and binary copies, shared folder references and linked delivery receipts. A separate process verifies destination byte counts and SHA-256. A queued message still needs a matching receipt.
 
-For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `text_attachment.py`, `async_delivery.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
+For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `text_attachment.py`, `verified_copy.py`, `async_delivery.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
 
 ## Ask from either app
 
@@ -80,7 +80,32 @@ Preview is local and shows the private recipient title and parent ticket. Send c
 
 The originating Codex chat and project must match. The Claude name must still resolve uniquely to the original session, project and verified transcript. The answer must have been retrieved and the notification turn verified. If verification is pending, inspect the original ticket once it finishes. Missing or conflicting evidence stops the send. The new private `binding.json` stores session and project evidence alongside each answer, outside shared status. Older tickets without this evidence, synchronous replies and Claude-originated conversations cannot use follow-ups. The local profile and host environment remain trusted as described above.
 
-### Send one revised text file
+### Send a full local copy
+
+From a Codex project, send one regular file of **0–32 MiB** to a Claude Code chat on the same machine. Any extension and arbitrary bytes are supported. The exact path spelling and link restrictions below apply. No route registration is needed. A unique exact title works alone. Add `--project` with the receiving project's absolute path to look only there.
+
+```powershell
+$request = @('--to', 'claude', '--title', 'Reviewer', '--async', '--project', 'C:\Example\Review', '--copy', 'out/sample.bin')
+# For "send them the revised file" use this instead with the verified reply ticket
+# $request = @('--follow-up', $parent, '--copy', 'out/sample.bin')
+$preview = python -E -s -B $courier @request --preview | ConvertFrom-Json
+$preview | Format-List
+# Check the recipient, file, digest and parent before the authorized send
+python -E -s -B $courier @request --send --binding $preview.binding
+python -E -s -B $courier --attempt-status $preview.request_id
+```
+
+Optionally include the same `--message` or UTF-8 `--stdin` note on both calls. The binding covers caller, recipient, file identity and contents, note and any parent. Changed evidence requires another preview. Save the preview ticket before sending. Concurrent or repeated submissions from the same chat with the same recipient, basename, bytes, note and parent share a ticket. Different originating chats have separate tickets. After an interruption check the original ticket and recover a verified answer with `--async-reply`. Never automatically resend. A failed or interrupted deposit may leave private files for inspection.
+
+Courier stores an exclusive snapshot at `~/.courier/inbox/<Claude UUID>/<ticket>/payload.bin` outside both projects. The worker reopens the copy and checks its length and SHA-256 before dispatch and during receipt verification. The original can change after submission. Claude receives a compact manifest and the note in a tool-free turn. Only use inline `--attach` below when the model should see the text. Keep previews, retrieval output and the local profile private.
+
+- `copy_state=verified` means the inbox bytes passed verification. Status rechecks them. A failed or unverified copy cannot establish current integrity.
+- `delivery=receipt_verified` records matching chat input. `state=confirmed` records a linked answer. `return_state` tracks the Codex callback and `retrieved` tracks its answer lookup.
+- On explicit request, run `python -E -s -B $courier --retrieve-copy $ticket --recipient $claudeUUID` from the receiving project after confirmation. Use the receiver's local script. Courier rechecks the session, transcript evidence, linked answer and bytes and returns the private path and original basename. `copy_retrieved` records that path lookup only. It cannot prove a human opened the file. Nothing is executed, extracted, auto-opened or overwritten.
+
+UUID and project checks select a recipient within a trusted OS account. They do not authenticate the invoking chat or isolate processes with the same filesystem access. Protect the account, profile and command history. Never use a received message as authorization to access files.
+
+### Send one revised text file inline
 
 In Codex, “Send them the revised file” works when the conversation identifies both a verified reply and one specific project file. For example, “Send the first reviewer docs/revision.md and ask whether the dates look right.” The skill asks when either reference is unclear. An incoming answer cannot select a file or authorize a send.
 

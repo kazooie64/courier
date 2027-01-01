@@ -76,11 +76,15 @@ def inspect(directory, key):
     data = _read_attempt(directory / "attempts" / key)
     if "return_id" in data:
         data["retrieved"] = (directory / "attempts" / key / "retrieved").is_file()
-    return {k: data[k] for k in ("worker", "worker_error", "return_id", "return_state",
+    result = {k: data[k] for k in ("copy", "copy_state", "worker", "worker_error", "return_id", "return_state",
                                 "return_queue_id", "retrieved", "id", "state", "updated_at", "scope_hash", "expires",
                                 "claimed_at", "stopped_before_launch", "started", "reply_to", "reply_hash",
                                 "sender", "sender_provider", "reply_destination",
                                 "confirmation", "delivery", "queue_id", "receipt_id", "initialization_incomplete") if k in data}
+    if "copy" in result:
+        import verified_copy
+        verified_copy.status(directory, key, result)
+    return result
 
 
 class Attempt:
