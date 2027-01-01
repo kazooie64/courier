@@ -640,7 +640,7 @@ def main(*, pending=None):
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--message", help="Plain text to send")
     inputs.add_argument("--file", type=Path, help="UTF-8 text file to send")
-    inputs.add_argument("--stdin", action="store_true", help="Read text on stdin")
+    inputs.add_argument("--stdin", action="store_true", help="Read strict UTF-8 from a pipe or text from the console")
     parser.add_argument("--execute", type=UUID, help="Execute one work order with this stable UUID")
     parser.add_argument("--format", choices=["md", "txt", "json", "code"], help="Result format")
     parser.add_argument("--require", action="append", default=[], help="Required text or JSON key")
@@ -749,7 +749,19 @@ def main(*, pending=None):
         with args.file.open(encoding="utf-8-sig") as file:
             body = file.read(4001)
     if args.stdin:
-        body = sys.stdin.read(4001)
+        stream = getattr(sys.stdin, "buffer", None)
+        if stream is None or sys.stdin.isatty():
+            # The worker supplies Unicode StringIO. Let the console decode itself.
+            body = sys.stdin.read(4001)
+        else:
+            # Preserve CR/LF exactly. Bound even a pipe that never reaches EOF.
+            raw = stream.read(4000 * 4 + 3 + 1)
+            if len(raw) > 4000 * 4 + 3:
+                parser.error("Provide at most 4000 text characters")
+            try:
+                body = raw.decode("utf-8-sig", errors="strict")
+            except UnicodeDecodeError:
+                parser.error("Piped --stdin requires valid UTF-8")
     if args.origin:
         if not body or not body.strip() or len(body) > 4000 or "\x00" in body:
             parser.error("Provide 1-4000 characters via --message, --file or --stdin")

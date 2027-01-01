@@ -526,6 +526,61 @@ class Background(unittest.TestCase):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 self.cli("--follow-up", key, "--message", "yes", "--send", *flags)
 
+    def test_console_and_worker_text_streams(self):
+        text = "\ufeffalready decoded \U0001f600\r\n"
+        console = Mock()
+        console.isatty.return_value = True
+        console.read.return_value = text
+        for stream in (console, io.StringIO(text)):
+            with patch.object(sys, "stdin", stream):
+                result = self.cli("--to", "claude", "--title", "Example", "--stdin", "--preview")
+            self.assertEqual(result["payload_sha256"], d.digest(text))
+        console.buffer.read.assert_not_called()
+
+    def test_follow_up_unicode_pipe(self):
+        parent = self.retrieved_parent()
+        env = c.environment()
+        env.update(CODEX_THREAD_ID=self.cid, PATH="", PYTHONIOENCODING="cp1252")
+        folder = self.home / "pipe-cli"
+        folder.mkdir()
+        for name in RUNTIME:
+            shutil.copyfile(Path(c.__file__).parent / name, folder / name)
+        script = folder / "check.py"
+        script.write_text("""import sys, json, subprocess, courier
+assert sys.stdin.encoding.lower() == 'cp1252'
+def capture(cmd, **kw):
+    courier.log("captured", body=json.load(kw["stdin"])["body"])
+subprocess.Popen = capture
+courier.main()
+""")
+        def invoke(*flags, data=b""):
+            return subprocess.run([sys.executable, "-s", "-B", str(script), "--follow-up", parent,
+                                   *flags], input=data, env=env, capture_output=True, timeout=15)
+
+        text = "Caf\u00e9 \u2014 \u65e5\u672c \U0001f600\r\nsecond\n"
+        raw = text.encode("utf8")
+        expected = json.loads(invoke("--message", text, "--preview").stdout)
+        self.assertEqual(expected["payload_sha256"], d.digest(text))
+        for data in (raw, b"\xef\xbb\xbf" + raw):
+            result = invoke("--stdin", "--preview", data=data)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            actual = json.loads(result.stdout)
+            for field in ("payload_sha256", "request_id"):
+                self.assertEqual(actual[field], expected[field])
+        for data in (b"invalid\xff", b"truncated\xe2\x80"):
+            rejected = invoke("--stdin", "--send", data=data)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"UTF-8", rejected.stderr)
+            self.assertFalse(rejected.stdout)
+        sent = invoke("--stdin", "--send", data=raw)
+        self.assertEqual(sent.returncode, 0, sent.stderr)
+        captured, ticket = map(json.loads, sent.stdout.decode("ascii").splitlines())
+        self.assertEqual(captured["body"], text)
+        self.assertEqual(ticket["id"], expected["request_id"])
+        repeat = invoke("--message", text, "--send")
+        self.assertNotEqual(repeat.returncode, 0)
+        self.assertEqual(json.loads(repeat.stdout)["event"], "existing_attempt")
+
     def test_worker_process_boundary(self):
         # Put doubles only in a disposable copy. The real foreground CLI launches
         # the real worker process and exits while its synthetic turn is blocked.
