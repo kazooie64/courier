@@ -81,7 +81,8 @@ class Background(unittest.TestCase):
         self.project.mkdir()
         self.cid, self.dest = str(uuid4()), str(uuid4())
         for key, value in dict(HOME=str(self.home), USERPROFILE=str(self.home),
-                               CODEX_THREAD_ID=self.cid, CODEX_HOME=None, CLAUDE_CONFIG_DIR=None).items():
+                               CODEX_THREAD_ID=self.cid, CODEX_HOME=None, CLAUDE_CONFIG_DIR=None,
+                               CLAUDE_SESSION_ID=None, CLAUDE_CODE_SESSION_ID=None).items():
             if key in os.environ:
                 self.addCleanup(os.environ.__setitem__, key, os.environ[key])
             else:
@@ -1058,6 +1059,211 @@ courier.main()
         with patch.object(Path, "lstat", linked), self.assertRaises(d.Halt):
             ta.snapshot("sub/file.txt")
 
+    def prepare_return(self):
+        self.copy_request()
+        self.copy_submit()
+        self.work()
+        self.parent = self.key
+        self.revised = self.project / "revised.bin"
+        self.revised.write_bytes(b"private revised bytes\xff\x00")
+        self.run.reset_mock()
+        return ["--return-copy", self.parent, "--current-claude", self.dest, "--copy", self.revised.name]
+
+    def bound(self, args):
+        preview = self.cli(*args, "--preview")
+        self.key = preview["request_id"]
+        return [*args, "--send", "--binding", preview["binding"]]
+
+    def local_process(self, args, host="claude"):
+        import install_skill as setup
+        script = self.home / setup.HOSTS[host] / "skills/courier/scripts/courier.py"
+        if not script.exists():
+            setup.install(self.home, setup.HOSTS, setup.package(setup.ROOT))
+            (script.parent / "offline.py").write_text(LOCAL_DOUBLE)
+        env = c.environment()
+        env.update(CODEX_THREAD_ID=self.cid, PATH="", MODE=self.mode)
+        return subprocess.Popen([sys.executable, "-E", "-s", "-B", str(script.parent / "offline.py"), *args],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def completed(self, proc):
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(json.loads(out.splitlines()[-1])["event"], "confirmed")
+        return out
+
+    def test_return_to_untitled_origin(self):
+        args = self.prepare_return()
+        with contextlib.closing(sqlite3.connect(self.home / ".codex/state_5.sqlite")) as db:
+            db.execute("UPDATE threads SET name=NULL")
+            db.commit()
+        with contextlib.chdir(self.project):
+            send = self.bound(args)
+            self.completed(self.local_process(send))
+            self.assertRaises(c.Stop, self.cli, *send)
+            self.assertRaises(d.Halt, self.cli, "--retrieve-copy", self.key)
+        prompt = json.loads(self.history.read_bytes().splitlines()[-2])["payload"]["content"][0]["text"]
+        self.assertNotIn("revised.bin", prompt)
+        self.assertNotIn("private revised", prompt)
+        packet = json.loads(prompt.splitlines()[-1])
+        self.assertEqual(packet["reply_to"], self.parent)
+        self.assertEqual(packet["copy"]["ticket"], self.key)
+        with patch.dict(os.environ, CODEX_THREAD_ID=str(uuid4())):
+            self.assertRaises(d.Halt, self.cli, "--retrieve-copy", self.key)
+        self.assertFalse(self.status()["copy_retrieved"])
+        result = self.cli("--retrieve-copy", self.key)
+        self.assertEqual(Path(result["path"]).read_bytes(), self.revised.read_bytes())
+        self.assertTrue(self.status()["copy_retrieved"])
+        self.assertEqual(self.source.read_bytes(), self.payload.read_bytes())
+        self.assertNotIn(self.revised.name, str(self.status()))
+        Path(result["path"]).write_bytes(b"tampered")
+        self.assertRaises(d.Halt, self.cli, "--retrieve-copy", self.key)
+
+    def test_return_wrong_caller_and_missing_parent(self):
+        args = self.prepare_return()
+        self.assertRaises(d.Halt, self.bound, args)
+        other = str(uuid4())
+        self.append(self.claude.with_name(other + ".jsonl"),
+                    dict(type="user", sessionId=other, cwd=str(self.project)))
+        with contextlib.chdir(self.project):
+            self.assertRaises(d.Halt, self.bound, [other if x == self.dest else x for x in args])
+            self.assertRaises(d.Halt, self.bound, [*args[:2], *args[4:]])
+            send = self.bound(args)
+            (self.root / "attempts" / self.parent / "binding.json").unlink()
+            self.assertRaises(d.Halt, self.cli, *send)
+        self.run.assert_not_called()
+
+    def test_return_stale_origin(self):
+        args = self.prepare_return()
+        with contextlib.chdir(self.project):
+            send = self.bound(args)
+            self.history.write_bytes(self.history.read_bytes().replace(b"session_meta", b"session_fake"))
+            self.assertRaises(d.Halt, self.cli, *send)
+        self.run.assert_not_called()
+
+    def test_return_changed_file_and_alias(self):
+        args = self.prepare_return()
+        with contextlib.chdir(self.project):
+            send = self.bound(args)
+            self.assertRaises(d.Halt, self.bound, [*args[:-1], "Revised.bin"])
+            self.revised.write_bytes(b"new")
+            self.assertRaises(c.Stop, self.cli, *send)
+            self.payload.write_bytes(b"substitution")
+            self.assertRaises(d.Halt, self.bound, args)
+        self.run.assert_not_called()
+
+    def peer_args(self, provider="claude"):
+        args = ["--peer", provider, "--native-unavailable", "--message", "private greeting",
+                "--project", str(self.project), "--title", "Example"]
+        if provider == "claude":
+            self.sender = str(uuid4())
+            self.sender_file = cs.folder(self.cwd) / (self.sender + ".jsonl")
+            self.sender_file.parent.mkdir(parents=True, exist_ok=True)
+            self.append(self.sender_file, dict(type="user", sessionId=self.sender, cwd=str(self.cwd)))
+            return [*args, "--current-claude", self.sender]
+        other = str(uuid4())
+        path = self.home / ".codex/sessions" / ("rollout-" + other + ".jsonl")
+        self.append(path, dict(type="session_meta", payload=dict(id=other, cwd=str(self.project))))
+        with contextlib.closing(sqlite3.connect(self.home / ".codex/state_5.sqlite")) as db:
+            db.execute("INSERT INTO threads VALUES(?,?,?,?,?,0)",
+                       (other, "Example", str(self.project), str(path), "paginated"))
+            db.commit()
+        return args
+
+    def test_peer_claude_selectors_concurrent(self):
+        args = self.peer_args()
+        selected = ["--via-courier" if x == "--native-unavailable" else x for x in args]
+        send = self.bound(selected)
+        key = self.key
+        again = self.bound(args)
+        self.assertEqual(self.key, key)
+        procs = [self.local_process(cmd) for cmd in (send, again)]
+        results = [p.communicate(timeout=15) for p in procs]
+        self.assertEqual(sorted(p.returncode for p in procs), [0, 1], results)
+        self.assertEqual(self.status()["state"], "confirmed")
+        self.assertEqual(self.claude.read_bytes().count(b"private greeting"), 1)
+        for secret in (self.sender, self.dest, "private greeting", "Example", str(self.project)):
+            self.assertNotIn(secret, str(self.status()))
+
+    def test_peer_codex_and_self_send(self):
+        args = self.peer_args("codex")
+        self.assertRaises(d.Halt, self.bound, [*args[:5], "--title", "Origin"])
+        self.completed(self.local_process(self.bound(args), "codex"))
+        self.assertEqual(self.status()["receipt_id"], self.key)
+
+    def test_peer_missing_context_or_native_choice(self):
+        args = self.peer_args()
+        with contextlib.redirect_stderr(io.StringIO()):
+            for flags in ([*args, "--via-courier"], [*args[:2], *args[3:]], [*args, "--copy", "x"]):
+                self.assertRaises(SystemExit, self.bound, flags)
+        for value in ("$" + "{CLAUDE_SESSION_ID}", "", str(uuid4())):
+            self.assertRaises(d.Halt, self.bound, [*args[:-1], value])
+        with patch.dict(os.environ, CLAUDE_SESSION_ID=self.sender):
+            self.bound(args[:-2])
+            self.assertRaises(d.Halt, self.bound, [*args[:-1], self.dest])
+        with contextlib.chdir(self.project):
+            self.assertRaises(d.Halt, self.bound, [*args[:-1], self.dest])
+        self.run.assert_not_called()
+
+    def test_peer_pending_claude(self):
+        send = self.bound(self.peer_args())
+        self.run.side_effect = None
+        self.run.return_value = Mock(stdout=json.dumps(dict(session_id=self.dest, subtype="queued")))
+        self.assertRaises(c.Stop, self.cli, *send)
+        self.assertEqual(self.status()["delivery"], "queued")
+        self.assertEqual(self.status()["state"], "uncertain")
+        self.assertNotIn("receipt_id", self.status())
+        self.assertRaises(c.Stop, self.cli, *send)
+        self.run.assert_called_once()
+
+    def test_peer_cold_codex(self):
+        self.mode = "cold"
+        self.completed(self.local_process(self.bound(self.peer_args("codex")), "codex"))
+        self.assertEqual(self.status()["receipt_id"], self.key)
+
+    def test_peer_changed_caller_and_note(self):
+        args = self.peer_args()
+        send = self.bound(args)
+        self.assertRaises(c.Stop, self.cli, *["changed" if x == "private greeting" else x for x in send])
+        self.sender_file.rename(self.sender_file.with_suffix(".old"))
+        self.sender_file.write_bytes(self.sender_file.with_suffix(".old").read_bytes())
+        self.assertRaises(c.Stop, self.cli, *send)
+        self.run.assert_not_called()
+
+    def test_peer_title_ambiguity(self):
+        args = self.peer_args()
+        self.append(self.sender_file, dict(type="custom-title", sessionId=self.sender, customTitle="Example"))
+        self.assertRaises(d.Halt, self.bound, [*args[:5], *args[7:]])
+        self.bound(args)
+        self.run.assert_not_called()
+
+    def test_return_missing_queue_evidence(self):
+        args = self.prepare_return()
+        with contextlib.chdir(self.project):
+            self.completed(self.local_process(self.bound(args)))
+        attempt = self.root / "attempts" / self.key / "status.json"
+        record = json.loads(attempt.read_bytes())
+        record["started"][0]["prompt_hash"] = "0" * 64
+        attempt.write_text(json.dumps(record))
+        self.assertRaises(d.Halt, self.cli, "--retrieve-copy", self.key)
+
+    def test_peer_denied(self):
+        send = self.bound(self.peer_args())
+        with patch.object(c, "check_auth", side_effect=PermissionError):
+            self.assertRaises(PermissionError, self.cli, *send)
+        self.assertTrue(self.status()["denied"])
+        self.assertEqual(self.status()["state"], "not_sent")
+        self.assertRaises(c.Stop, self.cli, *send)
+        self.run.assert_not_called()
+
+    def test_peer_unknown_submission(self):
+        send = self.bound(self.peer_args("codex"))
+        self.mode = "timeout"
+        proc = self.local_process(send, "codex")
+        proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(self.status()["state"], "uncertain")
+        self.assertRaises(c.Stop, self.cli, *send)
+
     def test_worker_process_boundary(self):
         # Put doubles only in a disposable copy. The real foreground CLI launches
         # the real worker process and exits while its synthetic turn is blocked.
@@ -1124,4 +1330,54 @@ if __name__ == "courier":
                     dict(type="event_msg", payload=dict(type="task_complete", turn_id="t"))):
                 f.write(json.dumps(entry) + "\n")
         return argparse.Namespace(stdout=f"Queued message {UUID(int=1)} for thread {args[1]}")
+'''
+
+LOCAL_DOUBLE = r'''
+import sys, json, os
+from types import SimpleNamespace
+from uuid import uuid4
+import courier as c
+
+def guard(event, args):
+    if event in ("subprocess.Popen", "socket.connect", "socket.getaddrinfo"):
+        raise AssertionError(event)
+
+sys.addaudithook(guard)
+
+def binary(name):
+    if "--peer" in sys.argv:
+        assert name == sys.argv[sys.argv.index("--peer") + 1]
+    return name
+
+def run(cli, action, *args):
+    if os.getenv("MODE") == "timeout":
+        raise TimeoutError
+    sid = c._active.selection.session
+    reply = "REPLY " + c._active.id + " offline"
+    if cli == "claude":
+        assert action == "--resume" and args[0] == sid
+        rows = [dict(type="user", sessionId=sid, cwd=os.getcwd(),
+                     message=dict(role="user", content=args[-1]))]
+        result = json.dumps(dict(session_id=sid, subtype="success", result=reply))
+    else:
+        assert action == "queue" and args[1] == sid
+        assert ("--resume" in args) == (os.getenv("MODE") == "cold")
+        rows = [dict(type="event_msg", payload=dict(type="task_started", turn_id="R",
+                     turn_attribution=dict(turn_trigger="queue"))),
+                dict(type="response_item", payload=dict(type="message", role="user",
+                     content=[dict(type="input_text", text=args[-1])])),
+                dict(type="event_msg", payload=dict(type="task_complete", turn_id="R",
+                     last_agent_message=reply))]
+        result = f"Queued message {uuid4()} for thread {sid}"
+    with c._active.selection.path.open("a") as stream:
+        for row in rows:
+            stream.write(json.dumps(row) + "\n")
+    return SimpleNamespace(stdout=result)
+
+c.binary = binary
+c.claude_state = lambda *_: "unloaded"
+c.codex_state = lambda *_: ("unloaded" if os.getenv("MODE") == "cold" else "loaded", c._active.selection.path)
+c.run = run
+c.check_auth = c.check_queue = lambda *_: None
+c.main()
 '''

@@ -30,3 +30,4 @@
 !/test_async_delivery.py
 !/text_attachment.py
 !/verified_copy.py
+!/local_routes.py

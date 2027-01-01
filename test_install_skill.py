@@ -27,6 +27,15 @@ class InstallTests(unittest.TestCase):
             for name, data in self.files.items():
                 self.assertEqual((folder / name).read_bytes(), data)
 
+    def test_plain_language_peer_routing(self):
+        text = self.files[Path("SKILL.md")].decode("utf8")
+        description = text.split("---", 2)[1]
+        for phrase in ("even without saying Courier", "explicitly chosen up front",
+                       "before any send", "Never switch after denial"):
+            self.assertIn(phrase, description)
+        for flag in ("--via-courier", "--native-unavailable", "--current-claude", "--return-copy"):
+            self.assertIn(flag, text)
+
     def test_collision_preserves_other_skill(self):
         path = self.home / ".claude/skills/courier/SKILL.md"
         path.parent.mkdir(parents=True)

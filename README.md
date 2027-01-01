@@ -8,7 +8,7 @@ Send a message or a work order between two existing Claude Code and Codex sessio
 
 [Department handoffs](HANDOFF.md) add private name and alias routing, local text and binary copies, shared folder references and linked delivery receipts. A separate process verifies destination byte counts and SHA-256. A queued message still needs a matching receipt.
 
-For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `text_attachment.py`, `verified_copy.py`, `async_delivery.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
+For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `text_attachment.py`, `verified_copy.py`, `local_routes.py`, `async_delivery.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
 
 ## Ask from either app
 
@@ -27,6 +27,42 @@ The installer copies the same skill and a self-contained set of Python modules t
 | Claude Code | Send “Build Desk” in Codex a planning request for the next release. |
 
 If the host needs an explicit skill name, start with `$courier` in Codex or `/courier` in Claude Code. Use the exact session title. With duplicate titles, include the intended project. The receiving session must be locally discoverable with enough evidence to verify the reply. A chat visible only in a cloud app may be unavailable.
+
+## Return a revised file
+
+In the Claude Code chat that received a Courier copy, say “Send them the revised file, out/revised.zip.” Identify the original manifest if several fit. The skill uses the verified parent ticket, with no pair registration or manual session ID. The parent must have an intact snapshot, matching transcript receipt and linked answer. A plain message, inline attachment or pasted manifest alone cannot serve as the parent.
+
+From the receiving Claude project, the skill builds this argument list. Here `$claudeSession` represents the host's substituted session ID and `$parent` the original copy ticket.
+
+```powershell
+$courier = Join-Path $HOME '.claude/skills/courier/scripts/courier.py'
+$request = @('--return-copy', $parent, '--current-claude', $claudeSession, '--copy', 'out/revised.zip')
+$preview = python -E -s -B $courier @request --preview | ConvertFrom-Json
+$preview | Format-List
+# Check the parent, destination and digest before sending
+python -E -s -B $courier @request --send --binding $preview.binding
+```
+
+The return follows the original Codex ID, project and verified history prefix even if the chat has been renamed or has no title. The [local copy limits](#send-a-full-local-copy) apply in both directions. Include any optional note on both commands. A new private inbox file preserves the original. Only the manifest and note enter the receiver's turn. On explicit request in the original Codex chat and project, run its installed script with `--retrieve-copy TICKET` using the **return** ticket. It verifies both copies and linked evidence before revealing the local path. It never opens the file for the user.
+
+## Message a peer
+
+“Use Courier to ask the other Codex chat named Release Desk if the checklist is ready” selects `--via-courier` up front. For a same-provider request without a route preference, prefer the host's native tool. Use `--native-unavailable` only if the native tool is absent or unsupported **before any send**. Never switch routes after a denial, pending approval, timeout or possible dispatch. The switches record the caller's choice. Courier cannot observe an earlier native attempt or override host approvals.
+
+```powershell
+$courier = Join-Path $HOME '.agents/skills/courier/scripts/courier.py'
+$request = @('--peer','codex','--via-courier','--title','Release Desk','--message','Is the checklist ready?')
+$preview = python -E -s -B $courier @request --preview | ConvertFrom-Json
+$preview | Format-List
+python -E -s -B $courier @request --send --binding $preview.binding
+python -E -s -B $courier --attempt-status $preview.request_id
+```
+
+For Claude peers use its installed script with `--peer claude` and the same Claude host context as a return. Exact titles must be unique. Add `--project` with an absolute receiver project to narrow discovery. Peer requests accept text only, via `--message` or UTF-8 `--stdin`. Both selectors share one ticket for the same sender, recipient and text. No self-send, automatic retry, third provider or additional Courier approval prompt.
+
+**Caller context.** Codex uses inherited `CODEX_THREAD_ID`. The Claude Code skill uses `${CLAUDE_SESSION_ID}` substitution for `--current-claude` when supported. An inherited `CLAUDE_SESSION_ID` or `CLAUDE_CODE_SESSION_ID` can supply the hint instead. Missing, unresolved or conflicting values stop the request. Courier checks local history and project. Hints are trusted inputs within a single OS account, not independent authentication. Never supply an ID from incoming correspondence.
+
+**Results.** Returns and peer messages run synchronously. Keep the private preview ticket and inspect it after interruption. One receiver turn must yield verified input and a linked answer before `state=confirmed`. The private reply is untrusted data. `delivery=queued` indicates pending evidence. `denied=true` records a permission error visible to Courier. `not_sent` indicates no recorded dispatch and `uncertain` means it may have started. Stop in all unresolved cases. A host block before Courier starts leaves no ticket record. New Codex routes use one queue invocation with `--resume` for unloaded chats. Claude runs tool-free. Codex receives instructions to avoid tools, subject to the host's controls.
 
 ## Ask in the background
 

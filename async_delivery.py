@@ -29,6 +29,11 @@ def origin(project, previous=None):
     chats.private_root()
     sid = chats.thread_hint()
     ensure(sid == os.environ.get("CODEX_THREAD_ID") and UUID(sid).int, "Invalid Codex origin")
+    return codex_identity(sid, project, previous)
+
+
+def codex_identity(sid, project, previous=None):
+    ensure(str(UUID(sid)) == sid and UUID(sid).int, "Invalid Codex identity")
     root = Path.home() / ".codex"
     db_path = plain(root / "state_5.sqlite")
     with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
@@ -135,13 +140,13 @@ def resume(job):
 
 def store_reply(attempt, response):
     ensure(attempt.data.get("receipt_id") == attempt.id and attempt.data["delivery"] == "receipt_verified",
-           "No verified Claude receipt")
+           "No verified recipient receipt")
     with (attempt.path / "source.txt").open("xb") as f:
         f.write(attempt.summary["destination_title"].encode("utf8"))
         f.flush()
         os.fsync(f.fileno())
     with (attempt.path / "binding.json").open("x", encoding="utf8") as f:
-        json.dump(dict(scope=attempt.summary, record=attempt.selection.record,
+        json.dump(dict(scope=attempt.summary, record=getattr(attempt, "initial_record", attempt.selection.record),
                        project_key=attempt.selection.project_key), f)
         f.flush()
         os.fsync(f.fileno())

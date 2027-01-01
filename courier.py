@@ -5,6 +5,7 @@ import chat_selection
 import title_selection
 import text_attachment
 import verified_copy
+import local_routes
 import dispatch_attempt
 import datetime
 import hashlib
@@ -64,12 +65,18 @@ def run(*args):
 
 
 def check_auth(claude, codex):
+    if claude:
+        check_claude_auth(claude)
+    if codex:
+        login = run(codex, "login", "status")
+        require("Logged in using ChatGPT" in login.stdout + login.stderr, "Check ChatGPT login")
+
+
+def check_claude_auth(claude):
     auth = json.loads(run(claude, "auth", "status", "--json").stdout)
     require(auth.get("loggedIn") and auth.get("authMethod") == "claude.ai"
             and auth.get("apiProvider") == "firstParty"
             and auth.get("subscriptionType") in ("max", "pro"), "Check Claude subscription")
-    login = run(codex, "login", "status")
-    require("Logged in using ChatGPT" in login.stdout + login.stderr, "Check ChatGPT login")
 
 
 delivery_started = False
@@ -139,9 +146,11 @@ def enqueue(cli, target, message):
     if _active:
         _active.before_launch("codex", target, message)
     delivery_started = True
-    result = run(cli, "queue", "--thread", target, "--message", message)
-    match = re.search(r"Queued message ([\da-f-]{36}) for thread ([\da-f-]{36})", result.stdout)
-    require(match and match[2] == target, "Queue uncertain. Inspect before retrying")
+    resume = ("--resume",) if getattr(_active, "resume_queue", False) else ()
+    result = run(cli, "queue", "--thread", target, *resume, "--message", message)
+    matches = list(re.finditer(r"Queued message ([\da-f-]{36}) for thread ([\da-f-]{36})\b", result.stdout))
+    require(len(matches) == 1 and matches[0][2] == target, "Queue uncertain. Inspect before retrying")
+    match = matches[0]
     if getattr(_active, "named", False):
         _active.update("uncertain", delivery="queued", queue_id=str(UUID(match[1])))
     log("queued", queue_id=str(UUID(match[1])))
@@ -378,7 +387,11 @@ def codex_turn(cli, target, prompt, expected, on_queued=None):
         if on_queued:
             on_queued()
 
-    if state == "loaded":
+    local = hasattr(_active, "initial_record")
+    if local:
+        require(offset == _active.initial_record["size"], "Codex changed before dispatch")
+        _active.resume_queue = state == "unloaded"
+    if state == "loaded" or local:
         dispatch()
         answer = wait_history(history, offset, prompt)
     else:
@@ -386,7 +399,13 @@ def codex_turn(cli, target, prompt, expected, on_queued=None):
         require(wait_history(history, offset, prompt, 10) == answer, "History mismatch")
     if getattr(_active, "named", False):
         _active.selection.check(receipt=True)
-        _active.update("uncertain", delivery="receipt_verified", receipt_id=_active.id)
+        verified_copy.recheck(_active)
+        record = _active.selection.record
+        if local:
+            verified_copy.codex_proof(history, offset, record["size"],
+                                     dispatch_attempt.digest(prompt), dispatch_attempt.digest(answer))
+        _active.update("uncertain", delivery="receipt_verified", receipt_id=_active.id,
+                       receipt_size=record["size"], receipt_hash=record["fingerprint"])
         log("receipt_verified", id=_active.id)
     require(expected(answer), "Unlinked Codex reply")
     return answer
@@ -482,12 +501,14 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
     require(order is None or kind == "work-order", "Only work orders may execute")
     require(body.strip() and len(body) <= 4000 and "\x00" not in body, "Use 1-4000 text characters")
     mid = attempt_id()
-    claude, codex = binary("claude"), binary("codex")
+    peer = getattr(_active, "summary", {}).get("peer")
+    claude = binary("claude") if not peer or origin == "claude" else None
+    codex = binary("codex") if not peer or origin == "codex" else None
     check_auth(claude, codex)
     selection = getattr(_active, "selection", None)
     attribution = dict(sender=origin)
     if getattr(_active, "named", False):
-        require(direct and selection.session == (source if origin == "codex" else target),
+        require(direct and selection.session == _active.summary["endpoints"][_active.summary["recipient"]],
                 "Unexpected direct recipient")
         if _active.summary.get("async_delivery"):
             sid = _active.summary["return_id"]
@@ -499,7 +520,7 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
         thread = app_server(codex, lambda send, get: chat_selection.read_metadata(send, get, selection.hint))
         chat_selection.verify_metadata(thread, selection.hint, selection.cwd)
         attribution = dict(sender=_active.data["sender"], sender_provider=_active.data["sender_provider"])
-    receiver = "codex" if origin == "claude" else "claude"
+    receiver = origin if peer else ("codex" if origin == "claude" else "claude")
     if not direct or receiver == "codex":
         check_queue(target)
         codex_state(target)
@@ -569,14 +590,14 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
                        lambda a: a.startswith(prefix) and 0 < len(a[len(prefix):].strip()) <= 4000)
     answer = response[len(prefix):].strip()
     if _active:
-        if getattr(_active, "named", False) and _active.summary.get("async_delivery"):
+        if getattr(_active, "named", False) and (_active.summary.get("async_delivery") or "copy" in packet):
             async_delivery.store_reply(_active, response)
         _active.reply(mid, response)
     if order:
         digest = order.save(answer)
         answer = json.dumps(dict(order_id=order.id, sha256=digest, status="saved",
                                  filename=order.output.name, content=answer), ensure_ascii=False)
-    elif getattr(_active, "named", False) and (receiver == "codex" or _active.summary.get("async_delivery")):
+    elif getattr(_active, "named", False) and (peer or receiver == "codex" or _active.summary.get("async_delivery")):
         return answer
     else:
         log("reply", reply_to=mid, body=answer)
@@ -630,7 +651,10 @@ def valid_route_name(name):
 class CourierParser(argparse.ArgumentParser):
     def error(self, message):
         # argparse can echo a mistaken filename or an unquoted note.
-        if any(arg.partition("=")[0] in {"--copy", "--retrieve-copy", "--recipient"} for arg in sys.argv[1:]):
+        flags = {arg.partition("=")[0] for arg in sys.argv[1:]}
+        if "--peer" in flags:
+            message = "Check peer provider, native availability or explicit Courier choice, title and binding"
+        elif flags.intersection({"--copy", "--retrieve-copy", "--recipient", "--return-copy", "--current-claude"}):
             message = "Invalid copy arguments. Check the route, quoted file and preview binding or retrieval ID"
         elif any(arg.partition("=")[0] == "--attach" for arg in sys.argv[1:]):
             message = "Use --follow-up ID --attach FILE with --preview or --send --binding DIGEST"
@@ -640,6 +664,12 @@ class CourierParser(argparse.ArgumentParser):
 def main(*, pending=None):
     global _active
     parser = CourierParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--peer", choices=["codex", "claude"], help="Same-provider text message")
+    route_choice = parser.add_mutually_exclusive_group()
+    route_choice.add_argument("--native-unavailable", action="store_true", help="No supported native route before send")
+    route_choice.add_argument("--via-courier", action="store_true", help="User selected Courier up front")
+    parser.add_argument("--current-claude", help="Claude skill session substitution")
+    parser.add_argument("--return-copy", help="Original verified Codex copy ticket")
     parser.add_argument("--copy", help="Copy one project-relative file to a private local inbox")
     parser.add_argument("--retrieve-copy", help="Return verified private path in recipient project")
     parser.add_argument("--recipient", type=UUID, help="Exact Claude UUID for local retrieval")
@@ -693,13 +723,14 @@ def main(*, pending=None):
     args = parser.parse_args()
     directory = Path.home() / ".courier"
     selection = None
+    local = local_routes.configure(parser, args, seen)
     if args.retrieve_copy is not None or args.recipient is not None:
-        if (seen != {"--retrieve-copy", "--recipient"}
+        if (seen not in ({"--retrieve-copy"}, {"--retrieve-copy", "--recipient"})
                 or not re.fullmatch("[0-9a-f]{24}", args.retrieve_copy or "")):
-            parser.error("Use --retrieve-copy TICKET --recipient UUID alone")
-        verified_copy.retrieve(directory, args.retrieve_copy, str(args.recipient), log)
+            parser.error("Use --retrieve-copy TICKET with --recipient UUID only for Claude")
+        verified_copy.retrieve(directory, args.retrieve_copy, str(args.recipient) if args.recipient else None, log)
         return
-    if args.copy is not None:
+    if args.copy is not None and not local:
         route = {"--follow-up"} if args.follow_up else {"--async", "--to", "--title"}
         if not args.follow_up and "--project" in seen:
             route.add("--project")
@@ -738,7 +769,7 @@ def main(*, pending=None):
         return
     if args.background and (not named or args.to != "claude" or args.kind != "message"):
         parser.error("--async supports only named text messages to Claude")
-    if named:
+    if named and not local:
         allowed = {"--follow-up", "--to", "--title", "--project", "--message", "--stdin", "--file", "--kind",
                    "--send", "--preview", "--request-id", "--reply-to", "--async"}
         if (seen - allowed or not args.to or not args.title or not args.title.strip()
@@ -832,7 +863,8 @@ def main(*, pending=None):
     elif body is not None or args.direct or args.reply_to or args.kind != "message":
         parser.error("Specify --from claude or --from codex")
     if named:
-        selection = title_selection.Destination(args)
+        route = local_routes.Route(directory, args) if local else None
+        selection = route.target if local else title_selection.Destination(args)
         setattr(args, args.to, UUID(selection.session))
     project = selection.project if selection else Path.cwd()
     route_hash = None
@@ -858,6 +890,17 @@ def main(*, pending=None):
     summary = (selection.scope(body) if named else
                dispatch_attempt.scope(args, body, project, route_hash, job))
     if named:
+        if local:
+            pin = route.bind(summary)
+            snapshot = route.record
+            if args.peer:
+                if args.preview:
+                    log("peer_preview", request_id=summary["request_id"], binding=pin,
+                        caller_id=route.caller, provider=args.peer, recipient_title=args.title,
+                        recipient_id=selection.session, project=str(project), untrusted=True,
+                        payload_sha256=summary["payload_sha256"])
+                    return
+                require(args.binding == pin, "Peer scope changed. Preview again")
         key = summary["request_id"]
         if args.background:
             snapshot = async_delivery.plan(summary, selection, pending[1] if pending else None)
@@ -869,7 +912,7 @@ def main(*, pending=None):
             name, data, pin = verified_copy.prepare(args.copy, summary, selection, snapshot)
             key = summary["request_id"]
             if args.preview:
-                log("copy_preview", request_id=key, binding=pin, parent_id=args.follow_up,
+                log("copy_preview", request_id=key, binding=pin, parent_id=args.follow_up or args.return_copy,
                     recipient_title=args.title, recipient_id=selection.session, project=str(project),
                     payload_sha256=summary["payload_sha256"], untrusted=True,
                     copy=dict(name=name, **summary["copy"]))
@@ -920,6 +963,9 @@ def main(*, pending=None):
         return
 
     def recheck():
+        if local:
+            route.recheck()
+            verified_copy.recheck(attempt)
         if args.background:
             async_delivery.check_origin(attempt, snapshot)
             verified_copy.recheck(attempt)
@@ -956,15 +1002,17 @@ def main(*, pending=None):
             log("existing_attempt", id=summary["request_id"])
             raise Stop("Request already reserved. Inspect original ID before retrying") from None
         raise
+    if args.copy is not None:
+        verified_copy.deposit(attempt, name, data)
     if args.background and not pending:
-        if args.copy is not None:
-            verified_copy.deposit(attempt, name, data)
         async_delivery.submit(sys.modules[__name__], attempt, args, body, snapshot)
         return
     attempt.attachment = args.attachment
     attempt.selection = selection
+    if local:
+        attempt.initial_record = selection.record
     attempt.named = named
-    log("attempt", id=attempt.id, **({} if "copy" in summary else summary))
+    log("attempt", id=attempt.id, **({} if local or "copy" in summary else summary))
     global delivery_started
     delivery_started = False
     try:
@@ -984,15 +1032,23 @@ def main(*, pending=None):
                               args.origin, args.kind, body, args.reply_to, args.direct, order, job)
         else:
             probe(str(args.claude), str(args.codex), True)
+        if local:
+            route.recheck()
+            if args.to == "claude":
+                local_routes.check_claude_receipt(attempt)
         if named and args.to == "codex":
             selection.check()
         verified_copy.recheck(attempt)
         attempt.finish()
-        if named and args.to == "codex":
+        if local:
+            log("private_reply", reply_to=attempt.id, body=answer, untrusted=True)
+        elif named and args.to == "codex":
             log("reply", reply_to=attempt.id, body=answer)
         log("confirmed", id=attempt.id, return_route=summary["reply_destination"],
             **({"delivery": "replied", "work_completed": False} if named else {}))
     except BaseException as error:
+        if local and isinstance(error, PermissionError):
+            attempt.update(attempt.data["state"], denied=True)
         if job and order.record.get("state") in {"baseline", "implementing", "testing", "reviewing"}:
             order.update("failed", phase=order.record["state"], reason=type(error).__name__)
         if order and order.record.get("state") in {"reserved", "dispatching"}:
@@ -1000,7 +1056,7 @@ def main(*, pending=None):
         if delivery_started and attempt.data["state"] == "not_sent":
             attempt.update("uncertain")
         log("attempt_stopped", id=attempt.id, state=attempt.data["state"],
-            delivery=attempt.data.get("delivery"))
+            delivery=attempt.data.get("delivery"), denied=attempt.data.get("denied", False))
         raise
     finally:
         _active = None
@@ -1009,6 +1065,8 @@ def main(*, pending=None):
             for lock in held:
                 if lock.exists() and lock.read_text() == attempt.id:
                     lock.unlink()
+        if local:
+            os.chdir(route.project)
 
 
 if __name__ == "__main__":

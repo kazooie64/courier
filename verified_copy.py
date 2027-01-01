@@ -9,6 +9,10 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import async_delivery as bg
+import chat_selection as chats
+from chat_selection import ensure
+from title_selection import plain
+from dispatch_attempt import digest
 import dispatch_attempt as journal
 import text_attachment as files
 from title_selection import Destination
@@ -37,9 +41,10 @@ def prepare(raw, scope, selection, origin):
     except (OSError, ValueError, journal.Halt):
         raise journal.Halt("Use one safe project-relative regular file up to 32 MiB") from None
     meta = manifest(data)
-    key = bg.fingerprint(["copy", scope["return_id"], scope["request_id"], parts[-1], meta])[:24]
+    caller = scope.get("caller_id") or scope.get("return_id")
+    key = bg.fingerprint(["copy", caller, scope["request_id"], parts[-1], meta])[:24]
     scope.update(request_id=key, copy=meta, name_hash=journal.digest(parts[-1]))
-    binding = bg.fingerprint([key, scope["return_id"], str(root), identity, scope["recipient_pin"],
+    binding = bg.fingerprint([key, caller, str(root), identity, scope["recipient_pin"],
                               origin["identity"], bool(selection.args.project), scope["destination_title"],
                               scope.get("parent_scope")])
     return parts[-1], data, binding
@@ -69,13 +74,15 @@ def write(path, data):
 
 
 def verify(directory, key, record):
-    sid = record["endpoints"]["claude"]
+    provider, = record["endpoints"]
+    check(provider in ("claude", "codex"))
+    sid = record["endpoints"][provider]
     check(str(UUID(sid)) == sid and record["id"] == key)
     path = folder(directory, "inbox", sid, key)
     meta = json.loads(files.read_file(path, ["metadata.json"], 65536)[0])
     scope, name = meta["scope"], meta["name"]
     check(bg.fingerprint(scope) == record["scope_hash"] and scope["request_id"] == key
-          and scope["endpoints"] == {"claude": sid} and scope["name_hash"] == journal.digest(name)
+          and scope["endpoints"] == {provider: sid} and scope["recipient"] == provider and scope["name_hash"] == journal.digest(name)
           and scope["copy"] == record["copy"])
     data, identity = files.read_file(path, ["payload.bin"], LIMIT, empty=True)
     check(manifest(data) == scope["copy"] and list(identity[1:]) == record["copy_identity"])
@@ -106,9 +113,10 @@ def recheck(attempt):
 
 def deposit(attempt, name, data):
     scope = attempt.summary
-    attempt.update("not_sent", copy_state="writing", copy=scope["copy"], return_id=scope["return_id"])
+    attempt.update("not_sent", copy_state="writing", copy=scope["copy"],
+                   **({"return_id": scope["return_id"]} if "return_id" in scope else {}))
     try:
-        parent = folder(attempt.root.parent, "inbox", scope["endpoints"]["claude"], create=True)
+        parent = folder(attempt.root.parent, "inbox", scope["endpoints"][scope["recipient"]], create=True)
         path = parent / attempt.id
         path.mkdir(mode=0o700)
         write(path / "metadata.json", json.dumps(dict(scope=scope, name=name)).encode())
@@ -146,29 +154,86 @@ def status(directory, key, result):
         return
 
 
-def retrieve(directory, key, sid, log):
+def codex_proof(path, before, after, prompt_hash, reply_hash):
+    """Bind the bytes used for the queue receipt to the pinned input and answer."""
+    with plain(path).open("rb") as stream:
+        stream.seek(before)
+        added = stream.read(after - before)
+    matched = completed = False
+    turn = None
+    for row in chats.rows(added):
+        item = row.get("payload", {})
+        kind = item.get("type")
+        if row["type"] == "event_msg" and kind == "task_started":
+            ensure(not matched, "Interrupted queue receipt")
+            turn = (item.get("turn_id") if (item.get("turn_attribution") or {}).get("turn_trigger") == "queue"
+                    else None)
+        elif row["type"] == "response_item" and kind == "message" and item.get("role") == "user":
+            for part in item.get("content", []):
+                if part.get("type") == "input_text" and digest(part["text"]) == prompt_hash:
+                    ensure(turn and not matched and not completed and len(item["content"]) == 1,
+                           "Duplicate or invalid queued input")
+                    matched = True
+        elif row["type"] == "event_msg" and kind in ("task_complete", "turn_aborted"):
+            if matched:
+                ensure(kind == "task_complete" and turn == item.get("turn_id")
+                       and digest(item["last_agent_message"].strip()) == reply_hash, "Changed queue reply")
+                completed, matched = True, False
+            turn = None
+    ensure(completed, "Missing queue proof")
+
+
+def evidence(directory, key, sid, project, provider):
     try:
         attempt = folder(directory, "attempts", key)
         record = journal._read_attempt(attempt)
-        check(record["endpoints"] == {"claude": sid} and record["copy_state"] == "verified"
+        check(record["endpoints"] == {provider: sid} and record["copy_state"] == "verified"
               and record["state"] == "confirmed" and record["confirmation"] == record["receipt_id"]
               == record["reply_to"] == key and record["delivery"] == "receipt_verified")
         path, name, scope = verify(directory, key, record)
-        project = Path.cwd().resolve(strict=True)
-        check(project == Path(scope["project"]) and scope["recipient"] == "claude")
+        check(project == Path(scope["project"]) and scope["recipient"] == provider)
         prefix = f"REPLY {key} "
         response = files.read_file(attempt, ["answer.txt"], 32768)[0].decode("utf8")
         check(record["started"] and len(record["started"]) == 1
-              and record["started"][0]["provider"] == "claude"
+              and record["started"][0]["provider"] == provider
               and journal.digest(response) == record["reply_hash"] and response.startswith(prefix)
               and 0 < len(response[len(prefix):].strip()) <= 4000)
         binding = json.loads(files.read_file(attempt, ["binding.json"], 131072)[0])
         check(binding["scope"] == scope and scope["recipient_pin"] ==
               bg.fingerprint([binding["record"], binding["project_key"]])
               and files.read_file(attempt, ["consumed"], 64)[0] == record["scope_hash"].encode())
-        selection = Destination(SimpleNamespace(to="claude", title=scope["destination_title"], project=project))
-        bg.verify_receipt(selection, scope, binding, record, scope["destination_title"])
+        if provider == "claude":
+            selection = Destination(SimpleNamespace(to="claude", title=scope["destination_title"], project=project))
+            bg.verify_receipt(selection, scope, binding, record, scope["destination_title"])
+        else:
+            parent = scope["reply_to"]
+            check(re.fullmatch("[0-9a-f]{24}", parent) and record.get("queue_id"))
+            _, _, original, prior = evidence(directory, parent, scope["caller_id"],
+                                             Path(scope["caller_project"]), "claude")
+            check(original["return_id"] == sid == prior["return_id"]
+                  and prior["scope_hash"] == scope["parent_scope"])
+            info, _ = bg.codex_identity(sid, project, binding["record"])
+            stat_info = project.stat()
+            check([stat_info.st_dev, stat_info.st_ino] == binding["project_key"])
+            with Path(info["history"]).open("rb") as stream:
+                prefix = stream.read(record["receipt_size"])
+            check(len(prefix) == record["receipt_size"] > binding["record"]["size"]
+                  and hashlib.sha256(prefix).hexdigest() == record["receipt_hash"])
+            codex_proof(Path(info["history"]), binding["record"]["size"], record["receipt_size"],
+                        record["started"][0]["prompt_hash"], record["reply_hash"])
         verify(directory, key, record)
+        return path, name, scope, record
+    except (OSError, ValueError, KeyError, TypeError, IndexError, journal.Halt):
+        raise journal.Halt(INVALID) from None
+
+
+def retrieve(directory, key, sid, log):
+    try:
+        attempt = folder(directory, "attempts", key)
+        provider = "claude" if sid else "codex"
+        if not sid:
+            sid = chats.thread_hint()
+        path, name, scope, record = evidence(directory, key, sid, Path.cwd().resolve(strict=True), provider)
         token = marker(record)
         receipt = attempt / "copy-retrieved"
         if receipt.exists():
