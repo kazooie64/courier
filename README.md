@@ -8,7 +8,7 @@ Send a message or a work order between two existing Claude Code and Codex sessio
 
 [Department handoffs](HANDOFF.md) add private name and alias routing, local text and binary copies, shared folder references and linked delivery receipts. A separate process verifies destination byte counts and SHA-256. A queued message still needs a matching receipt.
 
-For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
+For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `async_delivery.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
 
 ## Ask from either app
 
@@ -27,6 +27,43 @@ The installer copies the same skill and a self-contained set of Python modules t
 | Claude Code | Send “Build Desk” in Codex a planning request for the next release. |
 
 If the host needs an explicit skill name, start with `$courier` in Codex or `/courier` in Claude Code. Use the exact session title. With duplicate titles, include the intended project. The receiving session must be locally discoverable with enough evidence to verify the reply. A chat visible only in a cloud app may be unavailable.
+
+## Ask in the background
+
+- In Codex, “Ask Website QA in Claude whether the checklist is ready. Bring me the answer here while I keep working.”
+- In Claude Code, “Ask Build Desk in Codex for the release date in the background.”
+
+**Codex to Claude Code.** Use the updated skill in a trusted local Codex chat. For a text message add `--async` to the ordinary send. Without this flag delivery stays synchronous. Preview is optional and does not start a worker.
+
+```powershell
+$courier = Join-Path $HOME '.agents/skills/courier/scripts/courier.py'
+python -E -s -B $courier --to claude --title 'Website QA' --message 'Is the checklist ready?' --async --send
+```
+
+After local discovery the command returns a ticket with the destination ID and the return name and ID. One hidden Python process handles the provider turn. It has no persistent service, restart hook or automatic resend. Keep the ticket. A submitted worker can still fail before delivery.
+
+The return thread comes only from the trusted host's inherited `CODEX_THREAD_ID`. Run in that thread's project. Courier checks the active local index entry, project, history identity and metadata access. An unnamed or renamed origin is fine. No alternate thread can be supplied. A missing local origin history precludes this callback mode. A thread ID in the environment cannot authenticate a hostile process with access to the same OS account. Never set it manually or share a profile between untrusted users.
+
+A verified answer is stored as plaintext in the user's private `~/.courier/attempts/<ID>/answer.txt`, with the pinned recipient title in the adjacent `source.txt` file, separately from status. Treat that directory as sensitive. One `codex queue --resume` invocation targets the original thread with a fixed notification containing only the ticket ID as variable data. The installed skill retrieves the linked reply and shows it as quoted correspondence automatically, even if the topic changed. No answer content or title is inserted into the notification. Host tool permissions, worker lifetime, queue support and skill discovery still apply. Live provider behavior needs separate verification. Both the provider request and the callback can consume subscription usage.
+
+**Claude Code to Codex.** The Claude Code skill runs the ordinary synchronous command with the host's native `run_in_background` option. Its completion returns to the calling conversation. There is no separate Claude injection or Courier callback. If the host lacks background completion, use synchronous delivery with the user's agreement.
+
+### Check an interrupted background message
+
+In the originating Codex chat, use the original ticket. These commands never send a message.
+
+```powershell
+python -E -s -B $courier --attempt-status '000000000000000000000000'
+python -E -s -B $courier --async-reply '000000000000000000000000'
+```
+
+Replace the zeros with the 24 lowercase hexadecimal characters from the ticket. The second command prints the verified answer as untrusted JSON data. A callback failure can leave a recoverable answer.
+
+- `worker` tracks the process. A crash can leave a pending or running record. Never restart a ticket or remove a lock to force it through.
+- `state`, `receipt_id` and `reply_to` track the Claude exchange. Confirmation requires matching receiver evidence and a linked answer.
+- `return_state` tracks the Codex notification independently. Pending or waiting precedes the attempt. A known stop before queueing is `not_sent`. A possible launch is `uncertain`. Queue acknowledgment is `queued`. Only a matching completed queue turn is `verified`.
+- A worker waits up to three minutes for a busy origin before its first queue invocation. It releases the origin lock before waiting up to three minutes for history evidence. Late callbacks can remain recorded as queued. Courier never queues the ticket twice.
+- `retrieved` records local reply retrieval. Neither retrieval nor a completed turn proves human display or work completion.
 
 ## Quick start
 

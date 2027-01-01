@@ -26,3 +26,5 @@
 !/skills/courier/SKILL.md
 !/skills/courier/agents/
 !/skills/courier/agents/openai.yaml
+!/async_delivery.py
+!/test_async_delivery.py

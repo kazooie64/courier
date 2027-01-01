@@ -1,5 +1,6 @@
 """Exchange messages and work orders between existing Claude Code and Codex sessions."""
 import argparse
+import async_delivery
 import chat_selection
 import title_selection
 import dispatch_attempt
@@ -106,6 +107,10 @@ def ask(cli, session, prompt, allow_idle):
     return result["result"].strip()
 
 
+class BusyQueue(Stop):
+    pass
+
+
 def check_queue(target):
     # Read only a count. Fail closed if the local CLI schema changes.
     path = Path.home() / ".codex" / "queue_1.sqlite"
@@ -118,7 +123,8 @@ def check_queue(target):
             db.close()
     except sqlite3.Error:
         raise Stop("Cannot verify local queue. Check CLI version and default profile")
-    require(count == 0, "Target has pending work")
+    if count:
+        raise BusyQueue("Target has pending work")
 
 
 def enqueue(cli, target, message):
@@ -291,7 +297,22 @@ def context_note(payload):
                     for kind, source in zip(kinds, sources)))
 
 
-def wait_history(history, offset, prompt, timeout=120):
+def callback_skill(payload, turn):
+    # Only the host's selected-skill record for this exact queued turn is context.
+    labels = payload.get("internal_chat_message_metadata_passthrough")
+    parts = payload.get("content")
+    return (isinstance(turn, str) and isinstance(labels, dict)
+            and labels.get("turn_id") == turn and payload.get("turn_id", turn) == turn
+            and labels.get("content_item_kinds") == ["skills.selected_skill_instructions"]
+            and labels.get("content_item_metadata") == [{"provenance": {"type": "skills"}}]
+            and isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+            and parts[0].get("type") == "input_text"
+            and isinstance(parts[0].get("text"), str) and bool(parts[0]["text"].strip()))
+
+
+def wait_history(history, offset, prompt, timeout=120, *, callback_id=None):
+    allow_skill = (isinstance(callback_id, str) and re.fullmatch(r"[a-f0-9]{24}", callback_id)
+                   and prompt == async_delivery.notice(callback_id))
     deadline = time.monotonic() + timeout
     turn = None
     user_count = 0
@@ -323,6 +344,9 @@ def wait_history(history, offset, prompt, timeout=120):
                     turn = None
             elif (turn and entry.get("type") == "response_item" and kind == "message"
                   and payload.get("role") == "user" and not context_note(payload)):
+                if matched and allow_skill and callback_skill(payload, turn):
+                    allow_skill = False
+                    continue
                 user_count += 1
                 require(not matched, "Unexpected batched message")
                 parts = payload.get("content") or []
@@ -459,6 +483,10 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
     if getattr(_active, "named", False):
         require(direct and selection.session == (source if origin == "codex" else target),
                 "Unexpected direct recipient")
+        if _active.summary.get("async_delivery"):
+            sid = _active.summary["return_id"]
+            thread = app_server(codex, lambda send, get: chat_selection.read_metadata(send, get, sid))
+            chat_selection.verify_metadata(thread, sid, Path(_active.data["origin_project"]))
         attribution = dict(sender="invoking caller", sender_provider=origin)
     elif selection:
         require(direct and origin == "codex" and target is None, "Unexpected thread endpoint")
@@ -520,12 +548,14 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
                        lambda a: a.startswith(prefix) and 0 < len(a[len(prefix):].strip()) <= 4000)
     answer = response[len(prefix):].strip()
     if _active:
+        if getattr(_active, "named", False) and _active.summary.get("async_delivery"):
+            async_delivery.store_reply(_active, response)
         _active.reply(mid, response)
     if order:
         digest = order.save(answer)
         answer = json.dumps(dict(order_id=order.id, sha256=digest, status="saved",
                                  filename=order.output.name, content=answer), ensure_ascii=False)
-    elif getattr(_active, "named", False) and receiver == "codex":
+    elif getattr(_active, "named", False) and (receiver == "codex" or _active.summary.get("async_delivery")):
         return answer
     else:
         log("reply", reply_to=mid, body=answer)
@@ -576,9 +606,12 @@ def valid_route_name(name):
     return name.upper() not in ('CON', 'PRN', 'AUX', 'NUL', 'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9', 'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9')
 
 
-def main():
+def main(*, pending=None):
     global _active
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--async", dest="background", action="store_true",
+                        help="Direct Codex to Claude message with a background reply notification")
+    parser.add_argument("--async-reply", help="Retrieve a verified private answer in the originating chat")
     parser.add_argument("--to", choices=["claude", "codex"], help="Send directly by exact session title")
     parser.add_argument("--title", help="Exact recipient title, including case and punctuation")
     parser.add_argument("--preview", action="store_true", help="Describe scope offline")
@@ -625,9 +658,18 @@ def main():
     directory = Path.home() / ".courier"
     selection = None
     named = args.to is not None or args.title is not None
+    if args.async_reply is not None:
+        if seen != {"--async-reply"}:
+            parser.error("Use --async-reply ID alone")
+        title, body = async_delivery.answer(directory, args.async_reply)
+        log("private_reply", reply_to=args.async_reply, untrusted=True, recipient_title=title, body=body)
+        (directory / "attempts" / args.async_reply / "retrieved").touch(mode=0o600)
+        return
+    if args.background and (not named or args.to != "claude" or args.kind != "message"):
+        parser.error("--async supports only named text messages to Claude")
     if named:
         allowed = {"--to", "--title", "--project", "--message", "--stdin", "--file", "--kind",
-                   "--send", "--preview", "--request-id", "--reply-to"}
+                   "--send", "--preview", "--request-id", "--reply-to", "--async"}
         if (seen - allowed or not args.to or not args.title or not args.title.strip()
                 or not (args.preview ^ args.send)
                 or (args.request_id is not None and not re.fullmatch("[0-9a-f]{24}", args.request_id))):
@@ -734,8 +776,18 @@ def main():
                dispatch_attempt.scope(args, body, project, route_hash, job))
     if named:
         key = summary["request_id"]
-        if (directory / "attempts" / key).exists():
-            log("existing_attempt", **dispatch_attempt.inspect(directory, key))
+        if args.background:
+            snapshot = async_delivery.plan(summary, selection, pending[1] if pending else None)
+        if pending:
+            attempt = pending[0]
+            # The originating thread may have been renamed since submission.
+            summary["return_name"] = attempt.summary["return_name"]
+            require(args.background and summary == attempt.summary, "Worker scope or recipient changed")
+        elif (directory / "attempts" / key).exists():
+            prior = dispatch_attempt.inspect(directory, key)
+            if prior.get("return_id") != summary.get("return_id"):
+                raise Stop("Request already reserved with a different return destination")
+            log("existing_attempt", **prior)
             raise Stop("Request already reserved. Inspect original ID before retrying")
     elif selection:
         summary.update(request_id=args.request_id, new_claude=selection.new,
@@ -744,10 +796,12 @@ def main():
         require((args.preview and args.binding is None) or args.binding == summary["binding"],
                 "Missing or stale --binding. Review the current preview")
     if args.preview:
-        log("preview", **summary)
+        log("preview", **{k: v for k, v in summary.items() if k != "destination_title"})
         return
 
     def recheck():
+        if args.background:
+            async_delivery.check_origin(attempt, snapshot)
         if selection:
             selection.check()
         if named and args.to == "codex" and hasattr(attempt, "receiver_state"):
@@ -769,12 +823,18 @@ def main():
     directory.mkdir(mode=0o700, exist_ok=True)
     held = []
     try:
-        attempt = dispatch_attempt.Attempt(directory, summary, recheck)
+        if pending:
+            attempt.recheck = recheck
+        else:
+            attempt = dispatch_attempt.Attempt(directory, summary, recheck)
     except FileExistsError:
         if named:
             log("existing_attempt", id=summary["request_id"])
             raise Stop("Request already reserved. Inspect original ID before retrying") from None
         raise
+    if args.background and not pending:
+        async_delivery.submit(sys.modules[__name__], attempt, args, body, snapshot)
+        return
     attempt.selection = selection
     attempt.named = named
     log("attempt", id=attempt.id, **summary)
