@@ -8,11 +8,14 @@ HOSTS = {"codex": ".agents", "claude": ".claude"}
 RUNTIME = ("courier.py", "text_attachment.py", "verified_copy.py", "local_routes.py", "async_delivery.py", "dispatch_attempt.py", "chat_selection.py", "title_selection.py", "code_order.py")
 
 
+INBOX = ("active_inbox.py", "push_identity.py", "push_hooks.py", "idle_wake.py")
+
+
 def package(root):
     skill = root / "skills" / "courier"
     files = {Path(name): (skill / name).read_bytes()
              for name in ("SKILL.md", "agents/openai.yaml")}
-    for name in RUNTIME:
+    for name in (*RUNTIME, *INBOX):
         files[Path("scripts") / name] = (root / name).read_bytes()
     return files
 
