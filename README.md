@@ -43,6 +43,7 @@ python -I -B $inbox --status $draft.ticket
 | --- | --- |
 | preview | The encrypted draft expires in ten minutes. No delivery is authorized yet. |
 | queued | Stored locally for up to 24 hours. The receiver has not taken it yet. |
+| held | The recipient process changed before handoff. The old ticket stays on hold and does not block mail authorized for the new process. |
 | offered | The hook claimed the message once. A crash or missing response can leave receipt uncertain. Never resend automatically. |
 | acknowledged | The same chat returned the exact challenge on a Stop event. Any optional answer is untrusted. This does not prove work completed. |
 | expired | No longer eligible for delivery. |

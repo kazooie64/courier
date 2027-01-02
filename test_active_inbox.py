@@ -182,6 +182,24 @@ class Inbox(unittest.TestCase):
             self.assertIn(second["ticket"], self.marker(self.hook()))
             self.assertEqual(self.status(first)["state"], "expired")
 
+    def test_restarted_receiver_does_not_starve_new_mail(self):
+        from dispatch_attempt import Halt
+        class Replaced(Halt):
+            pass
+        self.identity.Replaced = Replaced
+        self.record["process"] = 1
+        old = self.enqueue(self.preview("old"))
+        self.record["process"] = 2
+        new = self.enqueue(self.preview("new"))
+        def check(record, event):
+            if record["process"] == 1:
+                raise Replaced("stale")
+            self.verify(record, event)
+        self.identity.verify.side_effect = check
+        self.assertIn(new["ticket"], self.marker(self.hook()))
+        self.assertEqual(self.status(old)["state"], "held")
+        self.assertIsNone(self.hook())
+
     def test_isolated_script(self):
         home = Path(self.home)
         scripts = home / "scripts"

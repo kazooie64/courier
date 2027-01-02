@@ -12,6 +12,10 @@ from dispatch_attempt import Halt
 from local_routes import claude_hint
 
 
+class Replaced(Halt):
+    """A verified main-session event has a different process from the preview."""
+
+
 def _retry(read):
     # No side effects to retry here. Only incomplete snapshots are transient.
     for delay in (0.04, 0.12, 0.24, None):
@@ -135,5 +139,8 @@ def verify(record, event=None):
                and _project(event.get("cwd")).is_relative_to(origin), "Wrong Claude hook context")
         _, name, process = cs.relocated_project(path, origin)
         ensure(name == record["title"], "Wrong Claude session title")
-    ensure(not record["process"] or record["process"] == process, "Claude process changed")
+    if record["process"] and record["process"] != process:
+        if event is not None:
+            raise Replaced("Claude process changed")
+        raise Halt("Claude process changed")
     _history(record, path)

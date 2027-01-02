@@ -242,6 +242,7 @@ def hook(event):
                     save(db, item)
     if guarded:
         return
+    from dispatch_attempt import Halt
     # An unrelated later failure must not roll back a valid acknowledgment.
     with transaction(path) as db:
         while row := db.execute(pending, (target,)).fetchone():
@@ -250,7 +251,16 @@ def hook(event):
                 item["state"] = "expired"
                 save(db, item)
                 continue
-            identity.verify(item["recipient"], event)
+            try:
+                identity.verify(item["recipient"], event)
+            except Halt as exc:
+                if not isinstance(exc, identity.Replaced):
+                    raise
+                # A newly verified process cannot inherit a prior process's
+                # authorization. Retain the old ticket without starving later mail.
+                item["state"] = "held"
+                save(db, item)
+                continue
             now = time.time()
             require(item["queued_at"] <= now < item["expires"])
             item.update(state="offered", offered_at=now,

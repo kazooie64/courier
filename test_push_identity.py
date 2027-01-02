@@ -68,7 +68,9 @@ class Routing(unittest.TestCase):
         self.live.write_text(json.dumps(dict(self.agent, updatedAt=333)))
         access.verify(pin, self.event)
         self.live.write_text(json.dumps(dict(self.agent, startedAt=1234)))
-        self.assertRaises(Halt, access.verify, pin, self.event)
+        self.assertRaises(access.Replaced, access.verify, pin, self.event)
+        self.assertRaises(Halt, access.verify, pin)
+        access.verify(access.recipient(self.name), self.event)
 
     def test_changed_hook_or_history(self):
         pin = access.recipient(self.name)
