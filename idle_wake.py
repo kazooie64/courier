@@ -97,6 +97,11 @@ def listen(event):
     with listener(sid, pin["pid"]) as alive:
         if not alive:
             return
+
+        def can_offer():
+            push_hooks.configure(Path.home(), "check-wake")
+            return alive(0) and time.monotonic() < deadline and is_idle(registry, original)
+
         # Give ordinary synchronous delivery first chance. Keep idle polls local
         # to this process's small registry entry and an indexed queue lookup.
         while time.monotonic() + POLL < deadline and alive(POLL):
@@ -108,7 +113,7 @@ def listen(event):
                 return
             if not is_idle(registry, original):
                 continue
-            result = inbox.hook(event)
+            result = inbox.hook(event, can_offer=can_offer)
             if result:
                 return result["hookSpecificOutput"]["additionalContext"]
 

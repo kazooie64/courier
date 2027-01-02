@@ -70,6 +70,14 @@ class Inbox(unittest.TestCase):
         context = result["hookSpecificOutput"]["additionalContext"]
         return next(line for line in context.splitlines() if inbox.MARKER.fullmatch(line))
 
+    def test_late_busy_keeps_ticket_queued(self):
+        item = self.enqueue(self.preview())
+        gate = Mock(return_value=False)
+        self.assertIsNone(inbox.hook(self.event, can_offer=gate))
+        gate.assert_called_once_with()
+        self.assertEqual(self.status(item)["state"], "queued")
+        self.assertIn(item["ticket"], self.marker(self.hook()))
+
     def test_both_providers_receipt(self):
         for provider in ("claude", "codex"):
             item = self.preview(provider=provider)

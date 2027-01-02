@@ -203,7 +203,7 @@ def notification(item, event):
                 hookSpecificOutput=dict(hookEventName=event, additionalContext=context))
 
 
-def hook(event):
+def hook(event, *, can_offer=None):
     kind = event.get("hook_event_name")
     if kind not in ("PostToolUse", "Stop") or "agent_id" in event or "agent_transcript_path" in event:
         return
@@ -261,6 +261,10 @@ def hook(event):
                 item["state"] = "held"
                 save(db, item)
                 continue
+            # The listener may have waited for this lock or for history
+            # verification while the receiver started work or opted out.
+            if can_offer is not None and not can_offer():
+                return
             now = time.time()
             require(item["queued_at"] <= now < item["expires"])
             item.update(state="offered", offered_at=now,

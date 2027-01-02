@@ -99,6 +99,15 @@ class Wake(unittest.TestCase):
         self.invoke()
         self.hook.assert_not_called()
 
+    def test_busy_inside_claim(self):
+        def offer(event, *, can_offer):
+            self.registry.write_text(json.dumps(dict(self.agent, status="busy")))
+            self.assertFalse(can_offer())
+        self.alive.side_effect = [True, True, True, False]
+        self.hook.side_effect = offer
+        self.invoke()
+        self.hook.assert_called_once()
+
     def test_change(self):
         def change(_):
             self.registry.write_text(json.dumps(dict(self.agent, startedAt=2)))
