@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -84,7 +85,6 @@ class Inbox(unittest.TestCase):
             self.assertEqual(self.enqueue(item)["state"], "offered")
             for wrong in (marker + "!", "quoted " + marker, marker + "\nmore", marker[:-4] + "zzzz"):
                 self.stop(wrong)
-            self.stop(marker, True)
             self.stop(marker.replace(item["ticket"], "a" * 24))
             self.assertEqual(self.status(item)["state"], "offered")
             self.stop("COURIER ANSWER Received\n" + marker)
@@ -155,6 +155,49 @@ class Inbox(unittest.TestCase):
         self.assertIsNone(self.stop(marker))
         self.assertEqual(self.status(first)["state"], "acknowledged")
         self.assertEqual(self.status(second)["state"], "queued")
+
+    def test_guarded_stop_ack_only(self):
+        first, second = self.preview("1"), self.preview("2")
+        self.enqueue(first)
+        self.enqueue(second)
+        marker = self.marker(self.stop("normal"))
+        self.assertIsNone(self.stop(marker, True))
+        self.assertEqual(self.status(first)["state"], "acknowledged")
+        self.assertEqual(self.status(second)["state"], "queued")
+        self.assertIn(second["ticket"], self.marker(self.hook()))
+
+    def test_admission_without_write_lock(self):
+        first, second = self.preview("1"), self.preview("2")
+        self.enqueue(first)
+        def verify(record, event=None):
+            if event is None:
+                self.assertIn(first["ticket"], self.marker(inbox.hook(self.event)))
+        self.identity.verify.side_effect = verify
+        self.enqueue(second)
+
+    def test_skip_expired_fifo(self):
+        first = self.enqueue(self.preview("1"))
+        with patch.object(inbox.time, "time", return_value=first["expires"]):
+            second = self.enqueue(self.preview("2"))
+            self.assertIn(second["ticket"], self.marker(self.hook()))
+            self.assertEqual(self.status(first)["state"], "expired")
+
+    def test_isolated_script(self):
+        home = Path(self.home)
+        scripts = home / "scripts"
+        scripts.mkdir()
+        script = scripts / "active_inbox.py"
+        script.write_bytes(Path(inbox.__file__).read_bytes())
+        (scripts / "push_identity.py").write_text(
+            "def sender(p,h): return dict(provider=p, session='a', project='test')\n"
+            "def recipient(t,p): return dict(title=t, session='b', project='test')\n")
+        (home / "push_identity.py").write_text("raise RuntimeError('cwd import')")
+        output = subprocess.check_output(
+            [sys.executable, "-I", "-B", str(script), "--preview", "--from", "codex",
+             "--title", "Example", "--message", "example"], cwd=home,
+            env=dict(os.environ, HOME=self.home, USERPROFILE=self.home, PYTHONPATH=self.home))
+        self.assertEqual(json.loads(output)["state"], "preview")
+        self.assertTrue(inbox.database().exists())
 
     def test_expiration(self):
         item = self.preview()

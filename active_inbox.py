@@ -11,6 +11,9 @@ import sqlite3
 import sys
 import time
 
+if __name__ == "__main__" and sys.flags.isolated:
+    sys.path.insert(0, str(Path(__file__).resolve(strict=True).parent))
+
 PREVIEW_TTL = 600
 QUEUE_TTL = 86400
 MARKER = re.compile(r"COURIER RECEIPT ([a-f0-9]{24}) ([a-f0-9]{32})")
@@ -159,20 +162,30 @@ def access(args):
     import push_identity as identity
     ticket = args.enqueue or args.status
     require(re.fullmatch("[a-f0-9]{24}", ticket))
-    with transaction(database()) as db:
+    path = database()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.4)) as ro:
+        ro.row_factory = sqlite3.Row
+        ro.execute("PRAGMA trusted_schema=OFF")
+        item = load(lookup(ro, ticket))
+    # Discovery can take seconds. Keep it outside both the read and write locks.
+    provider = item["sender"]["provider"]
+    require(provider == "claude" or args.current_claude is None)
+    require(identity.sender(provider, args.current_claude) == item["sender"])
+    if not args.enqueue:
+        return report(item)
+    require(args.binding == item["binding"])
+    if item["state"] != "preview" or expired(item):
+        return report(item)
+    identity.verify(item["recipient"])
+    with transaction(path) as db:
         item = load(lookup(db, ticket))
-        provider = item["sender"]["provider"]
-        require(provider == "claude" or args.current_claude is None)
-        require(identity.sender(provider, args.current_claude) == item["sender"])
-        if args.enqueue:
-            require(args.binding == item["binding"])
-            if item["state"] == "preview" and not expired(item):
-                identity.verify(item["recipient"])
-                now = time.time()
-                require(item["created"] <= now < item["expires"])
-                sequence = db.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM inbox").fetchone()[0]
-                item.update(state="queued", sequence=sequence, queued_at=now, expires=now + QUEUE_TTL)
-                save(db, item)
+        require(args.binding == item["binding"])
+        if item["state"] == "preview":
+            now = time.time()
+            require(item["created"] <= now < item["expires"])
+            sequence = db.execute("SELECT COALESCE(MAX(sequence),0)+1 FROM inbox").fetchone()[0]
+            item.update(state="queued", sequence=sequence, queued_at=now, expires=now + QUEUE_TTL)
+            save(db, item)
         return report(item)
 
 
@@ -194,8 +207,7 @@ def hook(event):
     kind = event.get("hook_event_name")
     if kind not in ("PostToolUse", "Stop") or "agent_id" in event or "agent_transcript_path" in event:
         return
-    if kind == "Stop" and event.get("stop_hook_active") is not False:
-        return
+    guarded = kind == "Stop" and event.get("stop_hook_active") is not False
     session = event["session_id"]
     require(isinstance(session, str) and session)
     path = database()
@@ -210,7 +222,7 @@ def hook(event):
     pending = "SELECT * FROM inbox WHERE target=? AND state='queued' ORDER BY sequence LIMIT 1"
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.1)) as ro:
         ro.execute("PRAGMA trusted_schema=OFF")
-        if not ro.execute(pending, (target,)).fetchone() and not (
+        if (guarded or not ro.execute(pending, (target,)).fetchone()) and not (
                 match and ro.execute("SELECT 1 FROM inbox WHERE target=? AND ticket=? AND state='offered'",
                                      (target, match[1])).fetchone()):
             return
@@ -228,6 +240,8 @@ def hook(event):
                         if 0 < len(answer) <= 500:
                             item["untrusted_answer"] = answer
                     save(db, item)
+    if guarded:
+        return
     # An unrelated later failure must not roll back a valid acknowledgment.
     with transaction(path) as db:
         while row := db.execute(pending, (target,)).fetchone():
