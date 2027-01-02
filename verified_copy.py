@@ -100,6 +100,7 @@ def recheck(attempt):
             info = project.stat()
             check((project, path, record["session"], record["identity"]) ==
                   (selected.project, selected.path, selected.session, selected.record["identity"])
+                  and record.get("relocation") == selected.record.get("relocation")
                   and record.get("ownership") == selected.record.get("ownership")
                   and selected.project_key == (info.st_dev, info.st_ino)
                   and record["size"] >= attempt.data["receipt_size"])
