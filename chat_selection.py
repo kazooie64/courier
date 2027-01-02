@@ -82,8 +82,12 @@ def private_root():
     return root
 
 
+def storage_name(project):
+    return Path(re.sub("[^a-zA-Z0-9]", "-", str(project)))
+
+
 def folder(project):
-    path = private_root() / re.sub("[^a-zA-Z0-9]", "-", str(project))
+    path = private_root() / storage_name(project)
     ensure(path.resolve() == path, "Redirected project unavailable")
     return path
 
@@ -101,7 +105,7 @@ def read_file(path):
 def rows(data):
     for line in data.splitlines():
         if line.strip():
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=unique_fields)
             ensure(isinstance(row, dict), "Unknown Claude history format")
             yield row
 
@@ -119,16 +123,90 @@ def local_cwd(value):
     return ".." not in path.parts and (os.name != "nt" or bool(re.fullmatch("[a-zA-Z]:", path.drive)))
 
 
-def metadata(path, project, *, named=False):
+RELOCATION = ("Cannot verify the relocated Claude project. Check the exact title and open "
+              "the original interactive chat in its storage project before previewing again.")
+
+
+def unique_transcript(path):
+    # Probe only the exact UUID elsewhere. Do not read another project's chats.
+    for directory in private_root().iterdir():
+        if directory == path.parent:
+            continue
+        ensure(not directory.is_symlink() and not directory.is_junction(), RELOCATION)
+        if directory.is_dir():
+            try:
+                (directory / path.name).lstat()
+            except FileNotFoundError:
+                continue
+            raise Halt("Duplicate Claude session UUID in another project")
+
+
+def relocated_project(path, scope):
+    root = private_root().parent / "sessions"
+    ensure(root.is_dir() and root.resolve() == root and not root.is_junction(), RELOCATION)
+    candidates = []
+    for file in root.iterdir():
+        if file.suffix.lower() != ".json" or not file.stem.isdecimal():
+            continue
+        ensure(not file.is_symlink() and file.resolve() == file and file.is_file()
+               and file.stat().st_nlink == 1 and file.stat().st_size <= 1048576, RELOCATION)
+        raw = file.read_bytes()
+        item = json.loads(raw, object_pairs_hook=unique_fields)
+        ensure(isinstance(item, dict), RELOCATION)
+        if item.get("sessionId") != path.stem:
+            try:
+                alias = UUID(str(item.get("sessionId")))
+            except ValueError:
+                continue
+            ensure(str(alias) != path.stem, RELOCATION)
+            continue
+        pid = item.get("pid")
+        ensure(type(pid) is int and pid > 0 and str(pid) == file.stem
+               and item.get("kind") == "interactive" and local_cwd(item.get("cwd")), RELOCATION)
+        project = absolute_path(item["cwd"])
+        ensure((scope is None or project == scope) and storage_name(project) == Path(path.parent.name)
+               and folder(project) == path.parent
+               and project_path(project) == project, RELOCATION)
+        # Heartbeat writes can replace the registry file without changing its owner.
+        pin = dict(pid=pid, project=str(project))
+        if "startedAt" in item:
+            start = item["startedAt"]
+            ensure((type(start) is int and start > 0) or
+                   (isinstance(start, str) and start.strip()), RELOCATION)
+            pin["startedAt"] = start
+        candidates.append((project, item.get("name"), pin))
+    ensure(len(candidates) == 1, RELOCATION)
+    unique_transcript(path)
+    return candidates[0]
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    ensure(len(result) == len(pairs), RELOCATION)
+    return result
+
+
+def metadata(path, project, *, named=False, expected_first=None):
     session = path.stem
     ensure(canonical_id(session), "Invalid Claude session ID")
     identity, data = read_file(path)
     title = None
-    last = None
+    last = relocation = None
+    owned = False
     for row in rows(data):
         if row.get("type") in ("user", "assistant"):
-            # Only the first owned conversation row establishes a named route.
-            if named and last is not None:
+            if named and last is None:
+                first = absolute_path(row.get("cwd"))
+                ensure(expected_first is None or first == expected_first, "Claude origin changed during selection")
+                # Compare the forward encoding only. Never reconstruct a path from the slug.
+                if storage_name(first) != Path(path.parent.name):
+                    ensure(local_cwd(row["cwd"]), RELOCATION)
+                    project, expected_title, relocation = relocated_project(path, project)
+                else:
+                    ensure((project is None or project == first) and project_path(first) == first
+                           and folder(first) == path.parent, "Claude session project mismatch")
+                    project = first
+            if named and (last is not None or relocation):
                 ensure(row.get("sessionId") == session and not row.get("isSidechain")
                        and local_cwd(row.get("cwd")), "Invalid Claude history identity or location")
             else:
@@ -136,6 +214,8 @@ def metadata(path, project, *, named=False):
                        and isinstance(row.get("cwd"), str) and absolute_path(row["cwd"]).is_absolute()
                        and (last is not None or matches(row, project, session)),
                        "Session identity or project mismatch")
+            if relocation and not row.get("isMeta") and matches(row, project, session):
+                owned = True
             last = row
         elif row.get("type") in ("custom-title", "agent-name"):
             field = "customTitle" if row["type"] == "custom-title" else "agentName"
@@ -144,8 +224,13 @@ def metadata(path, project, *, named=False):
                    "Invalid title metadata")
             title = row[field]
     ensure(last and (named or matches(last, project, session)), "Missing or mismatched current project")
-    return dict(session=session, title=title, identity=identity, size=len(data),
-                fingerprint=hashlib.sha256(data).hexdigest())
+    result = dict(session=session, title=title, identity=identity, size=len(data),
+                  fingerprint=hashlib.sha256(data).hexdigest())
+    if relocation:
+        ensure(owned and title and title.strip() and expected_title == title, RELOCATION)
+        result["relocation"] = relocation
+        result["ownership"] = digest(json.dumps([session, title, relocation], sort_keys=True))
+    return result
 
 
 def inventory(project, *, named=False):

@@ -97,22 +97,21 @@ def claude_match(title, project, cache):
             if name != title:
                 continue
             ensure(canonical_id(path.stem) and isinstance(cwd, str), "Incomplete matching session")
-            original = absolute_path(cwd)
-            if project:
-                ensure(original == project, "Matching Claude origin differs from scoped project")
-            origin = project_path(original)
-            ensure(original == origin, "Redirected Claude origin")
-            ensure(folder(origin) == directory, "Claude session project mismatch")
-            record = metadata(path, origin, named=True)
+            first = absolute_path(cwd)
+            record = metadata(path, project, named=True, expected_first=first)
+            origin = absolute_path(record.get("relocation", {}).get("project", cwd))
             ensure(record["title"] == title, "Claude title changed during selection")
-            matches.append((origin, path, record))
-    origin, path, record = single(matches)
+            matches.append((origin, path, record, first))
+    origin, path, record, first = single(matches)
     for directory, cwd, owner, _ in witnesses:
         ensure(directory == path.parent and owner == record["session"]
-               and (cwd is None or absolute_path(cwd) == origin),
+               and (cwd is None or absolute_path(cwd) == first),
                "Foreign Claude title has no verified owner in this project")
     if witnesses:
-        record["ownership"] = digest(json.dumps(sorted(item[-1] for item in witnesses)))
+        evidence = sorted(item[-1] for item in witnesses)
+        if "relocation" in record:
+            evidence = [record["ownership"], evidence]
+        record["ownership"] = digest(json.dumps(evidence))
     return origin, path, record
 
 
@@ -225,6 +224,7 @@ class Destination(Selection):
         info = project.stat()
         ensure(project == self.project and path == self.path and record["session"] == self.session
                 and (info.st_dev, info.st_ino) == self.project_key
+                and record.get("relocation") == self.record.get("relocation")
                 and record.get("ownership") == self.record.get("ownership")
                 and record["identity"] == identity and record["fingerprint"] == hashlib.sha256(data).hexdigest(),
                "Claude receipt owner changed")

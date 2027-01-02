@@ -96,7 +96,8 @@ class Route:
 
     def recheck(self):
         sid, record = self.identify()
-        ensure(sid == self.caller and record["identity"] == self.record["identity"],
+        ensure(sid == self.caller and record["identity"] == self.record["identity"]
+               and record.get("relocation") == self.record.get("relocation"),
                "Caller changed")
         if not self.args.peer:
             ensure(self.original()[0] == self.parent, "Parent copy changed")
@@ -120,6 +121,7 @@ def check_claude_receipt(attempt):
     st = project.stat()
     ensure(project == target.project and path == target.path and current["session"] == target.session
            and target.project_key == (st.st_dev, st.st_ino)
+           and current.get("relocation") == target.record.get("relocation")
            and current.get("ownership") == target.record.get("ownership")
            and current["identity"] == target.record["identity"], "Changed Claude recipient")
     with path.open("rb") as stream:

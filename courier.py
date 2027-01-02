@@ -92,6 +92,8 @@ def attempt_id():
 
 def ask(cli, session, prompt, allow_idle):
     state = claude_state(cli, session)
+    if getattr(getattr(_active, "selection", None), "record", {}).get("relocation"):
+        require(state == "idle", "Relocated Claude chat must be open and idle in the verified project")
     log("route", provider="claude", state=state)
     require(state != "wrong-project", "Run in the Claude project directory or use --route")
     require(state == "unloaded" or (allow_idle and state == "idle"), "Claude session in use")
@@ -257,6 +259,12 @@ def claude_state(cli, session):
     if len(matches) != 1:
         return "busy"
     agent = matches[0]
+    record = getattr(getattr(_active, "selection", None), "record", {})
+    pin = record.get("relocation")
+    if pin and (type(agent.get("pid")) is not int or agent["pid"] != pin["pid"]
+                or agent.get("name") != record["title"]
+                or ("startedAt" in pin and agent.get("startedAt") != pin["startedAt"])):
+        return "wrong-project"
     if agent.get("status") == "idle" and agent.get("kind") == "interactive":
         live = chat_selection.absolute_path(agent["cwd"])
         if getattr(_active, "named", False) and live != Path.cwd():
@@ -628,6 +636,8 @@ def exchange(source, target, origin, kind, body, reply_to=None, direct=False, or
         codex_state(target)
     if not direct or receiver == "claude":
         state = claude_state(claude, source)
+        if selection and selection.record.get("relocation"):
+            require(state == "idle", "Relocated Claude chat must be open and idle in the verified project")
         require(state != "wrong-project", "Run in the Claude project directory or use --route")
         require(state in ("idle", "unloaded"), "Claude is unavailable or busy")
     packet = dict(id=mid, kind=kind, **attribution, recipient=receiver,
@@ -1080,6 +1090,10 @@ def main(*, pending=None):
             require(async_delivery.parent(directory, args.follow_up, selection)[1] == parent_scope,
                     "Parent changed before dispatch")
         if selection:
+            selection.check()
+        if named and args.to == "claude" and selection.record.get("relocation") and attempt.data["started"]:
+            require(claude_state(binary("claude"), selection.session) == "idle",
+                    "Relocated Claude chat must remain open and idle in the verified project")
             selection.check()
         if named and args.to == "codex" and hasattr(attempt, "receiver_state"):
             check_queue(selection.session)

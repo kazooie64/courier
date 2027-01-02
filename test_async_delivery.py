@@ -746,6 +746,26 @@ courier.main()
     def retrieve(self, sid=None):
         return self.cli("--retrieve-copy", self.key, "--recipient", sid or self.dest)
 
+    def test_relocated_copy_retrieval_follow_up(self):
+        self.claude.write_bytes(b"")
+        self.append(self.claude, dict(type="custom-title", sessionId=self.dest, customTitle="Example"),
+                    dict(type="user", sessionId=self.dest, cwd=str(self.cwd)),
+                    dict(type="assistant", sessionId=self.dest, cwd=str(self.project)),
+                    dict(type="user", sessionId=self.dest, cwd=str(self.project / "child")))
+        agent = self.home / ".claude/sessions/52.json"
+        agent.parent.mkdir()
+        agent.write_text(json.dumps(dict(pid=52, sessionId=self.dest, name="Example",
+                                         kind="interactive", cwd=str(self.project))))
+        c.claude_state.return_value = "idle"
+        self.copy_request()
+        self.copy_submit()
+        self.work()
+        self.cli("--async-reply", self.key)
+        self.assertRaises(d.Halt, self.retrieve)
+        with contextlib.chdir(self.project):
+            self.assertEqual(Path(self.retrieve()["path"]), self.payload)
+        self.follow(self.key)
+
     def fork_history(self):
         other = self.claude.with_name(str(uuid4()) + ".jsonl")
         other.write_bytes(self.claude.read_bytes())

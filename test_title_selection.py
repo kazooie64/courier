@@ -13,6 +13,8 @@ from uuid import uuid4
 
 import courier as c
 import chat_selection as cs
+from courier import claude_state
+from title_selection import claude_match
 from dispatch_attempt import Halt, inspect
 
 
@@ -389,6 +391,144 @@ class Titles(unittest.TestCase):
                       r"\\?\C:\Project.", r"\\?\C:\A:stream", r"\\server\pipe\name"):
             with self.subTest(value=value), self.assertRaises(Halt):
                 cs.absolute_path(value)
+
+    def relocated(self, count=1):
+        self.path = self.claude()
+        title = dict(type="custom-title", sessionId=self.sid, customTitle=self.title)
+        old = dict(type="user", sessionId=self.sid, cwd=str(self.alt))
+        current = dict(type="assistant", sessionId=self.sid, cwd=str(self.proj))
+        self.path.write_bytes(b"")
+        self.append(self.path, title, dict(type="agent-name", sessionId=self.sid, agentName=self.title),
+                    *([old] * count), *([current] * (102 if count > 1 else 1)),
+                    dict(current, cwd=str(self.proj / "child")))
+        self.session = self.home / ".claude/sessions/42.json"
+        self.session.parent.mkdir()
+        self.agent = dict(pid=42, kind="interactive", sessionId=self.sid, name=self.title, cwd=str(self.proj))
+        self.session.write_text(json.dumps(self.agent))
+        c.claude_state.return_value = "idle"
+
+    def test_relocated_named_and_inventory(self):
+        self.relocated(1190)
+        self.assertRaises(Halt, cs.metadata, self.path, self.proj)
+        chats, skipped = cs.inventory(self.proj, named=True)
+        self.assertEqual(([item["session"] for item in chats], skipped), ([self.sid], 0))
+        for flags in ([], ["--project", str(self.proj)]):
+            result = self.invoke("claude", *flags, mode="--preview")[0]
+            self.assertEqual(result["project"], str(self.proj))
+        self.run.assert_not_called()
+        c.claude_state.assert_not_called()
+        self.assertEqual(self.invoke("claude", "--project", str(self.proj))[-1]["event"], "confirmed")
+
+    def test_relocated_missing_and_conflicting(self):
+        self.relocated()
+        self.session.unlink()
+        self.assertRaisesRegex(Halt, "relocated", self.invoke, "claude")
+        for bad in (dict(pid=43), dict(name="Different"), dict(kind="background"),
+                    dict(sessionId=str(uuid4())), dict(cwd=str(self.alt)), dict(cwd=str(self.proj / "child"))):
+            self.session.write_text(json.dumps(self.agent | bad))
+            self.assertRaises(Halt, self.invoke, "claude")
+        self.session.write_text(json.dumps(self.agent))
+        self.session.with_name("43.json").write_text(json.dumps(dict(self.agent, pid=43)))
+        self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_not_called()
+
+    def test_relocated_wrong_scope_and_duplicates(self):
+        self.relocated()
+        cs.folder(self.alt).mkdir()
+        self.assertRaises(Halt, self.invoke, "claude", "--project", str(self.alt))
+        duplicate = cs.folder(self.alt) / self.path.name
+        duplicate.write_text("{}\n")
+        self.assertRaises(Halt, self.invoke, "claude", "--project", str(self.proj))
+        self.run.assert_not_called()
+
+    def test_relocated_requires_owned_project_history(self):
+        self.relocated()
+        rows = list(cs.rows(self.path.read_bytes()))
+        for changes in (dict(isSidechain=True), dict(isMeta=True), dict(sessionId=str(uuid4())),
+                        dict(cwd=str(self.alt))):
+            self.path.write_bytes(b"")
+            self.append(self.path, *rows[:3], rows[3] | changes, rows[4])
+            self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_not_called()
+
+    def test_relocated_no_unloaded_or_busy_resume(self):
+        self.relocated()
+        for states in (["unloaded"], ["busy"], ["wrong-project"], ["idle", "unloaded"],
+                       ["idle", "idle", "busy"]):
+            c.claude_state.side_effect = states
+            self.assertRaises(c.Stop, self.invoke, "claude", "--request-id", uuid4().hex[:24])
+        self.run.assert_not_called()
+
+    def test_relocated_process_ownership(self):
+        self.relocated()
+        def owner():
+            return claude_match(self.title, self.proj, {})[2]["ownership"]
+        self.agent["startedAt"] = 1234
+        self.session.write_text(json.dumps(self.agent))
+        original = owner()
+        replacement = self.session.with_suffix(".tmp")
+        replacement.write_text(json.dumps(dict(self.agent, heartbeat=5)))
+        replacement.replace(self.session)
+        self.assertEqual(original, owner())
+        self.session.write_text(json.dumps(dict(self.agent, startedAt=5678)))
+        self.assertNotEqual(original, owner())
+        self.session.unlink()
+        self.session.with_name("43.json").write_text(json.dumps(dict(self.agent, pid=43)))
+        self.assertNotEqual(original, owner())
+
+    @unittest.skipUnless(os.name == "nt", "Windows paths")
+    def test_relocated_case_only_stays_original(self):
+        path = self.claude()
+        raw = path.read_bytes().replace(b"Example", b"example")
+        path.write_bytes(raw)
+        self.assertNotIn("relocation", cs.metadata(path, self.proj, named=True))
+
+    def test_relocated_inherited_owner(self):
+        self.relocated()
+        standalone = claude_match(self.title, self.proj, {})[2]["ownership"]
+        child = self.path.with_name(str(uuid4()) + ".jsonl")
+        child.write_bytes(self.path.read_bytes())
+        self.append(child, dict(type="custom-title", sessionId=child.stem, customTitle="Child"))
+        inherited = claude_match(self.title, self.proj, {})[2]["ownership"]
+        self.assertNotEqual(standalone, inherited)
+        self.session.unlink()
+        self.session.with_name("43.json").write_text(json.dumps(dict(self.agent, pid=43)))
+        self.assertNotEqual(inherited, claude_match(self.title, self.proj, {})[2]["ownership"])
+
+    def test_relocated_live_identity(self):
+        self.relocated()
+        self.agent.update(startedAt=1234, status="idle")
+        self.session.write_text(json.dumps(self.agent))
+        record = claude_match(self.title, self.proj, {})[2]
+        self.run.side_effect = None
+        with contextlib.chdir(self.proj), patch.object(c, "_active", Mock(named=True, selection=Mock(record=record))):
+            def state(agent):
+                self.run.return_value = Mock(stdout=json.dumps([agent]))
+                return claude_state("claude", self.sid)
+            self.assertEqual(state(self.agent), "idle")
+            for field in ("pid", "name", "startedAt"):
+                self.assertNotEqual(state({k:v for k,v in self.agent.items() if k != field}), "idle")
+            for change in (dict(pid=43), dict(pid=42.0), dict(startedAt=1235),
+                           dict(name="different"), dict(cwd=str(self.alt))):
+                self.assertNotEqual(state(self.agent | change), "idle")
+
+    def test_relocated_inventory_skips_invalid(self):
+        self.relocated()
+        normal = self.claude(sid=str(uuid4()))
+        for raw in ("{", "[]", '{"pid":42,"pid":42}'):
+            self.session.write_text(raw)
+            chats, skipped = cs.inventory(self.proj, named=True)
+            self.assertEqual(([item["session"] for item in chats], skipped), ([normal.stem], 1))
+
+    def test_relocated_receipt_drift(self):
+        self.relocated()
+        def change(*args):
+            result = self.provider(*args)
+            self.session.unlink()
+            return result
+        self.run.side_effect = change
+        self.assertRaises(Halt, self.invoke, "claude")
+        self.run.assert_called_once()
 
     def fork(self):
         self.path = self.claude()

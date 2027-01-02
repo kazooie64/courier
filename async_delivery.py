@@ -215,6 +215,7 @@ def verify_receipt(selection, scope, binding, data, title):
            and selection.project == Path(scope["project"])
            and list(selection.project_key) == binding["project_key"]
            and list(selection.record["identity"]) == binding["record"]["identity"]
+           and selection.record.get("relocation") == binding["record"].get("relocation")
            and selection.args.title == title, "Original Claude destination changed")
     with plain(selection.path).open("rb") as stream:
         prefix = stream.read(data["receipt_size"])
