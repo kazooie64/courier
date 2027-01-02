@@ -11,6 +11,9 @@ from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 import idle_wake as wake
+import push_identity
+
+real_hook = wake.inbox.hook
 
 
 @unittest.skipUnless(os.name == "nt", "Windows listener")
@@ -57,6 +60,66 @@ class Wake(unittest.TestCase):
         self.hook.assert_called_once()
         self.assertNotIn("last_assistant_message", self.hook.call_args.args[0])
         self.assertEqual(self.config.call_args_list, [call(self.home, "check-wake")] * 3)
+
+    def seed(self, state="offered", sid=None):
+        self.path.write_text(json.dumps(dict(type="user", sessionId=self.sid, cwd=str(self.home))) + "\n"
+                             + json.dumps(dict(type="custom-title", sessionId=self.sid,
+                                               customTitle="Synthetic")) + "\n")
+        recipient = push_identity.recipient("Synthetic", str(self.home))
+        ticket = "b"*24
+        marker = f"COURIER RECEIPT {ticket} " + "c"*32
+        with wake.inbox.transaction(wake.inbox.database(True), True) as db:
+            for index, key in enumerate((ticket, "d"*24), 1):
+                record = dict(ticket=key, sequence=index, recipient=recipient, sender=dict(provider="codex"),
+                              project=str(self.home), created=1, message="synthetic", queued_at=2,
+                              expires=4102444800, state="queued")
+                if index == 1:
+                    record.update(state=state, marker=marker, recipient=dict(recipient, session=sid or self.sid))
+                record["binding"] = wake.inbox.digest(wake.inbox.scope(record))
+                wake.inbox.save(db, record)
+        return marker
+
+    def test_guarded_rearm(self):
+        for state in ("offered", "acknowledged"):
+            marker = self.seed(state)
+            self.alive.side_effect = [True, True, True, False]
+            self.hook.side_effect = real_hook
+            out = wake.listen(dict(self.event, stop_hook_active=True,
+                                   last_assistant_message="COURIER ANSWER old\n" + marker))
+            self.assertIn("COURIER RECEIPT " + "d"*24, out)
+            self.assertNotIn(marker, out)
+            self.assertEqual(self.alive.call_args_list[0], call(wake.POLL))
+            with wake.inbox.transaction(wake.inbox.database()) as db:
+                prior = wake.inbox.load(wake.inbox.lookup(db, "b"*24))
+                self.assertEqual(prior["state"], state)
+                self.assertNotIn("untrusted_answer", prior)
+                self.assertEqual(wake.inbox.lookup(db, "d"*24)["state"], "offered")
+            self.alive.reset_mock()
+
+    def test_guarded_waits_through_approval(self):
+        marker = self.seed()
+        states = iter(["approval", "busy", "idle"])
+        def tick(delay):
+            if delay:
+                self.registry.write_text(json.dumps(dict(self.agent, status=next(states))))
+            return True
+        self.alive.side_effect = tick
+        self.invoke(True, stop_hook_active=True, last_assistant_message=marker)
+        self.pending.assert_called_once()
+        self.hook.assert_called_once()
+        self.assertNotIn("last_assistant_message", self.hook.call_args.args[0])
+        self.assertEqual(self.alive.call_args_list.count(call(wake.POLL)), 3)
+
+    def test_guarded_rejections(self):
+        marker = self.seed()
+        for text in (marker[:-1]+"f", marker+" extra", marker+"\nmore"):
+            self.invoke(stop_hook_active=True, last_assistant_message=text)
+        for changes in (dict(agent_id="x"), dict(agent_transcript_path="x")):
+            self.invoke(stop_hook_active=True, last_assistant_message=marker, **changes)
+        for changes in (dict(state="queued"), dict(state="held"), dict(sid=str(uuid4()))):
+            self.invoke(stop_hook_active=True, last_assistant_message=self.seed(**changes))
+        self.alive.assert_not_called()
+        self.hook.assert_not_called()
 
     def test_ignore(self):
         for changes in (dict(agent_id="a"), dict(agent_transcript_path="x"),

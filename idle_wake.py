@@ -81,15 +81,41 @@ def is_idle(registry, original):
     return current.get("status") == "idle"
 
 
+def verified_receipt(event, marker):
+    """A guarded Stop can arm a listener, never acknowledge or consume mail itself."""
+    import push_identity
+    path = inbox.database()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA trusted_schema=OFF")
+        row = inbox.lookup(db, marker[1])
+        if not row or row["state"] not in ("offered", "acknowledged"):
+            return False
+        item = inbox.load(row)
+    if item["recipient"]["session"] != event["session_id"] or item["marker"] != marker[0]:
+        return False
+    push_identity.verify(item["recipient"], event)
+    return True
+
+
 def listen(event):
-    if (event.get("hook_event_name") != "Stop" or event.get("stop_hook_active") is not False
+    if (event.get("hook_event_name") != "Stop" or type(event.get("stop_hook_active")) is not bool
             or "agent_id" in event or "agent_transcript_path" in event):
         return
     deadline = time.monotonic() + MAX_WAIT
-    # Only the synchronous hook may acknowledge a reply.
-    event.pop("last_assistant_message", None)
+    guarded = event["stop_hook_active"]
+    if guarded:
+        lines = (event.get("last_assistant_message") or "").splitlines()
+        marker = inbox.MARKER.fullmatch(lines[-1]) if lines else None
+        if not marker:
+            return
     push_hooks.configure(Path.home(), "check-wake")
     original = owner(event)
+    if guarded and not verified_receipt(event, marker):
+        return
+    # Only the synchronous Stop owns the prior answer. A future idle poll
+    # passes just the verified host context, never the original Stop payload.
+    event = {key: event[key] for key in ("session_id", "transcript_path", "cwd", "hook_event_name")}
     pin = original[3]
     sid = event["session_id"]
     target = inbox.digest(sid)
@@ -114,7 +140,7 @@ def listen(event):
             if not is_idle(registry, original):
                 continue
             try:
-                result = inbox.hook(event, can_offer=can_offer)
+                result = inbox.hook(dict(event, stop_hook_active=False), can_offer=can_offer)
             except sqlite3.OperationalError as exc:
                 # Another recipient can be validating history under the
                 # write lock. Recheck the queue on the next tick. A committed
