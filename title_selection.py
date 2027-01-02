@@ -28,7 +28,16 @@ def stamp(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def claude_title(path, cache, requested):
+def _snapshot_lines(stream, length):
+    # Bound the read even when an agent is continuously appending to the file.
+    while length:
+        line = stream.readline(length)
+        ensure(line, "Claude inventory changed during lookup")
+        length -= len(line)
+        yield line
+
+
+def claude_title(path, cache, requested, *, growing=False):
     # Read one record at a time. Never print or retain other conversations.
     before = stamp(path)
     key = path, requested
@@ -41,12 +50,12 @@ def claude_title(path, cache, requested):
     last_is_sidechain = has_foreign = False
     evidence = hashlib.sha256()
     with path.open("rb") as stream:
-        for line in stream:
+        for line in _snapshot_lines(stream, before[2]):
             ensure(line.endswith(b"\n"), "Incomplete Claude record. Retry discovery when idle")
             evidence.update(line)
             if not line.strip():
                 continue
-            row = json.loads(line)
+            row = json.loads(line, object_pairs_hook=unique_fields) if growing else json.loads(line)
             ensure(isinstance(row, dict), "Incomplete Claude metadata")
             kind = row.get("type")
             if kind in ("custom-title", "agent-name"):
@@ -64,7 +73,19 @@ def claude_title(path, cache, requested):
                 title = label
             if cwd is None and kind in ("user", "assistant"):
                 cwd = row.get("cwd")
-    ensure(stamp(path) == before, "Claude inventory changed during lookup")
+    after = stamp(path)
+    if growing and after[:2] == before[:2] and after[2] > before[2]:
+        # Only the old prefix is evidence. The active inbox rechecks the
+        # selected UUID, live name and new rows before offering anything.
+        check = hashlib.sha256()
+        with path.open("rb") as stream:
+            for line in _snapshot_lines(stream, before[2]):
+                check.update(line)
+        final = stamp(path)
+        ensure(final[:2] == before[:2] and final[2] >= after[2]
+               and check.digest() == evidence.digest(), "Claude inventory changed during lookup")
+    else:
+        ensure(after == before, "Claude inventory changed during lookup")
     if foreign:
         ensure(canonical_id(path.stem) and last_owner == path.stem and title and title.strip()
                and title != requested and not last_is_sidechain,
@@ -75,7 +96,7 @@ def claude_title(path, cache, requested):
     return title, cwd, None
 
 
-def claude_match(title, project, cache):
+def claude_match(title, project, cache, *, growing=False):
     root = private_root()
     dirs = [folder(project)] if project else root.iterdir()
     matches, witnesses = [], []
@@ -91,14 +112,14 @@ def claude_match(title, project, cache):
                 UUID(path.stem)
             except ValueError:
                 continue  # e.g. agent-*.jsonl
-            name, cwd, foreign = claude_title(path, cache, title)
+            name, cwd, foreign = claude_title(path, cache, title, growing=growing)
             if foreign:
                 witnesses.append((directory, cwd, *foreign))
             if name != title:
                 continue
             ensure(canonical_id(path.stem) and isinstance(cwd, str), "Incomplete matching session")
             first = absolute_path(cwd)
-            record = metadata(path, project, named=True, expected_first=first)
+            record = metadata(path, project, named=True, expected_first=first, inbox=growing)
             origin = absolute_path(record.get("relocation", {}).get("project", cwd))
             ensure(record["title"] == title, "Claude title changed during selection")
             matches.append((origin, path, record, first))
@@ -109,6 +130,8 @@ def claude_match(title, project, cache):
                "Foreign Claude title has no verified owner in this project")
     if witnesses:
         evidence = sorted(item[-1] for item in witnesses)
+        if growing:
+            record["witnesses"] = digest(json.dumps(evidence))
         if "relocation" in record:
             evidence = [record["ownership"], evidence]
         record["ownership"] = digest(json.dumps(evidence))

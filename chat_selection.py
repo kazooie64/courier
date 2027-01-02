@@ -141,8 +141,10 @@ def unique_transcript(path):
             raise Halt("Duplicate Claude session UUID in another project")
 
 
-def relocated_project(path, scope):
+def relocated_project(path, scope, *, allow_absent=False):
     root = private_root().parent / "sessions"
+    if allow_absent and not os.path.lexists(root):
+        return None
     ensure(root.is_dir() and root.resolve() == root and not root.is_junction(), RELOCATION)
     candidates = []
     for file in root.iterdir():
@@ -175,6 +177,8 @@ def relocated_project(path, scope):
                    (isinstance(start, str) and start.strip()), RELOCATION)
             pin["startedAt"] = start
         candidates.append((project, item.get("name"), pin))
+    if allow_absent and not candidates:
+        return None
     ensure(len(candidates) == 1, RELOCATION)
     unique_transcript(path)
     return candidates[0]
@@ -186,7 +190,7 @@ def unique_fields(pairs):
     return result
 
 
-def metadata(path, project, *, named=False, expected_first=None):
+def metadata(path, project, *, named=False, expected_first=None, inbox=False):
     session = path.stem
     ensure(canonical_id(session), "Invalid Claude session ID")
     identity, data = read_file(path)
@@ -201,7 +205,17 @@ def metadata(path, project, *, named=False, expected_first=None):
                 # Compare the forward encoding only. Never reconstruct a path from the slug.
                 if storage_name(first) != Path(path.parent.name):
                     ensure(local_cwd(row["cwd"]), RELOCATION)
-                    project, expected_title, relocation = relocated_project(path, project)
+                    active = relocated_project(path, project, allow_absent=inbox)
+                    if active is None:
+                        # A closed chat can only reserve mail. No launch, file
+                        # access or handoff is permitted with this evidence.
+                        ensure(project is not None and local_cwd(str(project))
+                               and folder(project) == path.parent and project_path(project) == project,
+                               "Specify the moved chat's storage project for a deferred inbox")
+                        relocation = dict(project=str(project), deferred=True)
+                        expected_title = None
+                    else:
+                        project, expected_title, relocation = active
                 else:
                     ensure((project is None or project == first) and project_path(first) == first
                            and folder(first) == path.parent, "Claude session project mismatch")
@@ -227,7 +241,8 @@ def metadata(path, project, *, named=False, expected_first=None):
     result = dict(session=session, title=title, identity=identity, size=len(data),
                   fingerprint=hashlib.sha256(data).hexdigest())
     if relocation:
-        ensure(owned and title and title.strip() and expected_title == title, RELOCATION)
+        ensure(owned and title and title.strip()
+               and (relocation.get("deferred") or expected_title == title), RELOCATION)
         result["relocation"] = relocation
         result["ownership"] = digest(json.dumps([session, title, relocation], sort_keys=True))
     return result

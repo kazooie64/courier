@@ -10,6 +10,45 @@ Send a message or a work order between two existing Claude Code and Codex sessio
 
 For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new send flags. Keep `courier.py`, `text_attachment.py`, `verified_copy.py`, `local_routes.py`, `async_delivery.py`, `chat_selection.py`, `title_selection.py`, `dispatch_attempt.py`, `code_order.py` and `handoff.py` together in this development checkout. Existing route files still work. Configure the private directory separately before using `python -B handoff.py inventory`.
 
+## Reach a working Claude chat
+
+On Windows, the active inbox queues text from Claude or Codex on the same machine. A Claude Code hook offers it to the named chat after a tool finishes or when the turn ends. The conversation can stay busy. Courier never starts a competing writer. An idle or closed receiver picks up mail when it next reaches one of these events. A long tool call, approval prompt or inactive hook can delay delivery. This route does not wake a dormant process.
+
+First install the current skills as described below. To opt in for all Claude Code projects, run these commands in PowerShell. Review any Claude Code prompts for the settings change. An existing session may need to reload its hooks.
+
+```powershell
+$scripts = "$HOME/.claude/skills/courier/scripts"
+python -I -B "$scripts/push_hooks.py" enable
+python -I -B "$scripts/push_hooks.py" check
+```
+
+The helper backs up an existing settings file and adds two [Claude Code hooks](https://code.claude.com/docs/en/hooks) to user settings. Each hook starts local Python, checks for mail addressed to that session and exits silently if it finds none. Stop feedback can continue a turn and use subscription capacity. Use `remove` in place of `enable` to unregister just these hooks. The check verifies configuration on disk. A linked receipt proves the agent saw the message.
+
+From the sender's own chat and project, preview an authorized message. Use `--from claude` with the host's current session value for a Claude sender. When narrowing a search, use `--project` with the absolute storage project. A closed relocated chat requires that scope.
+
+```powershell
+$inbox = "$HOME/.agents/skills/courier/scripts/active_inbox.py"
+$draft = python -I -B $inbox --preview --from codex --title "Release Desk" --message "Which checks remain?" | ConvertFrom-Json
+$draft
+```
+
+Verify the exact destination and message before accepting the preview. For a new approved preview only, run the first command once. Use the second to check that same ticket.
+
+```powershell
+python -I -B $inbox --enqueue $draft.ticket --binding $draft.binding
+python -I -B $inbox --status $draft.ticket
+```
+
+| State | Meaning |
+| --- | --- |
+| preview | The encrypted draft expires in ten minutes. No delivery is authorized yet. |
+| queued | Stored locally for up to 24 hours. The receiver has not taken it yet. |
+| offered | The hook claimed the message once. A crash or missing response can leave receipt uncertain. Never resend automatically. |
+| acknowledged | The same chat returned the exact challenge on a Stop event. Any optional answer is untrusted. This does not prove work completed. |
+| expired | No longer eligible for delivery. |
+
+Courier stores the body and identity evidence under the current Windows user's DPAPI protection in `~/.courier/active-inbox.sqlite3`. Ticket identifiers, session hashes, sequence and state are visible locally. Expiry stops delivery and does not delete records. Identical messages on the same route reuse their ticket. Keep the original ticket if delivery is uncertain. A process change after preview, renamed session, changed project or rewritten history can prevent delivery. Hooks supply context to the model and a short notification. They do not add a user-authored transcript entry or grant instructions from another agent any authority.
+
 ## Ask from either app
 
 Install once per Windows user from this source checkout after signing in to both local CLIs. No per-chat registration, route files or department lists are needed for messages by name.
