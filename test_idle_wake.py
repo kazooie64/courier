@@ -91,6 +91,33 @@ class Wake(unittest.TestCase):
         self.alive.assert_called_once()
         self.pending.assert_not_called()
 
+    def test_locked_writer_releases_then_offers_once(self):
+        path = wake.inbox.database(create=True)
+        ticks = []
+        with contextlib.closing(wake.sqlite3.connect(path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            def tick(seconds):
+                if seconds:
+                    ticks.append(seconds)
+                    if len(ticks) == 2:
+                        writer.rollback()
+                    return len(ticks) <= 2
+                return True
+            def claim(event, *, can_offer):
+                with wake.inbox.transaction(path):
+                    self.assertTrue(can_offer())
+                    return self.output
+            self.alive.side_effect = tick
+            self.hook.side_effect = claim
+            self.invoke(True)
+            self.assertEqual(self.hook.call_count, 2)
+            self.assertEqual(self.pending.call_count, 2)
+
+    def test_other_database_errors_stop_the_listener(self):
+        self.hook.side_effect = wake.sqlite3.OperationalError("unrelated failure")
+        self.invoke()
+        self.hook.assert_called_once()
+
     def test_late_busy(self):
         def busy(_):
             self.registry.write_text(json.dumps(dict(self.agent, status="busy")))

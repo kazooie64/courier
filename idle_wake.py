@@ -113,7 +113,16 @@ def listen(event):
                 return
             if not is_idle(registry, original):
                 continue
-            result = inbox.hook(event, can_offer=can_offer)
+            try:
+                result = inbox.hook(event, can_offer=can_offer)
+            except sqlite3.OperationalError as exc:
+                # Another recipient can be validating history under the
+                # write lock. Recheck the queue on the next tick. A committed
+                # offer is no longer queued and must never be replayed.
+                code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+                if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    continue
+                raise
             if result:
                 return result["hookSpecificOutput"]["additionalContext"]
 
