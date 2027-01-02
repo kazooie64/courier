@@ -8,7 +8,7 @@ HOSTS = {"codex": ".agents", "claude": ".claude"}
 RUNTIME = ("courier.py", "text_attachment.py", "verified_copy.py", "local_routes.py", "async_delivery.py", "dispatch_attempt.py", "chat_selection.py", "title_selection.py", "code_order.py")
 
 
-INBOX = ("active_inbox.py", "push_identity.py", "push_hooks.py")
+INBOX = ("active_inbox.py", "push_identity.py", "push_hooks.py", "idle_wake.py")
 
 
 def package(root):

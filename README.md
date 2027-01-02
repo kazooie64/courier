@@ -12,7 +12,7 @@ For this CLI, use the source checkout. The original v0.4.0 ZIP predates the new 
 
 ## Reach a working Claude chat
 
-On Windows, the active inbox queues text from Claude or Codex on the same machine. A Claude Code hook offers it to the named chat after a tool finishes or when the turn ends. The conversation can stay busy. Courier never starts a competing writer. An idle or closed receiver picks up mail when it next reaches one of these events. A long tool call, approval prompt or inactive hook can delay delivery. This route does not wake a dormant process.
+On Windows, the active inbox queues text from Claude or Codex on the same machine. A Claude Code hook offers it to the named chat after a tool finishes or when the turn ends. The conversation can stay busy. Courier never starts a competing writer. A long tool call, approval prompt or inactive hook can delay delivery. A closed receiver needs to reopen.
 
 First install the current skills as described below. To opt in for all Claude Code projects, run these commands in PowerShell. Review any Claude Code prompts for the settings change. An existing session may need to reload its hooks.
 
@@ -23,6 +23,8 @@ python -I -B "$scripts/push_hooks.py" check
 ```
 
 The helper backs up an existing settings file and adds two [Claude Code hooks](https://code.claude.com/docs/en/hooks) to user settings. Each hook starts local Python, checks for mail addressed to that session and exits silently if it finds none. Stop feedback can continue a turn and use subscription capacity. Use `remove` in place of `enable` to unregister just these hooks. The check verifies configuration on disk. A linked receipt proves the agent saw the message.
+
+**Optional wake for open, idle chats.** On Claude Code versions supporting [asyncRewake](https://code.claude.com/docs/en/hooks), use `enable-wake` to install the two hooks plus a background Stop hook. This can start a turn and consume subscription usage while you are away. Use `check-wake` to verify the settings and `remove-wake` to turn off just the background hook. The listener starts at a turn end after activation. A chat already sitting idle needs a turn to start listening. It waits for just under 24 hours in the same session. If the listener has ended or never started, mail stays queued for the next eligible event until expiry. The hook reports a message as context rather than typing into your chat. Only a linked acknowledgment confirms receipt.
 
 From the sender's own chat and project, preview an authorized message. Use `--from claude` with the host's current session value for a Claude sender. When narrowing a search, use `--project` with the absolute storage project. A closed relocated chat requires that scope.
 
@@ -43,7 +45,7 @@ python -I -B $inbox --status $draft.ticket
 | --- | --- |
 | preview | The encrypted draft expires in ten minutes. No delivery is authorized yet. |
 | queued | Stored locally for up to 24 hours. The receiver has not taken it yet. |
-| held | The recipient process changed before handoff. The old ticket stays on hold and does not block mail authorized for the new process. |
+| held | The recipient process or name changed before handoff. The old ticket stays on hold so newly authorized mail can proceed. |
 | offered | The hook claimed the message once. A crash or missing response can leave receipt uncertain. Never resend automatically. |
 | acknowledged | The same chat returned the exact challenge on a Stop event. Any optional answer is untrusted. This does not prove work completed. |
 | expired | No longer eligible for delivery. |

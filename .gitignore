@@ -25,6 +25,8 @@
 !/test_active_inbox.py
 !/push_identity.py
 !/push_hooks.py
+!/idle_wake.py
+!/test_idle_wake.py
 !/test_push_identity.py
 !/skills/
 !/skills/courier/
