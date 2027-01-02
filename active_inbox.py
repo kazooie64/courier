@@ -256,7 +256,7 @@ def hook(event):
             except Halt as exc:
                 if not isinstance(exc, identity.Replaced):
                     raise
-                # A newly verified process cannot inherit a prior process's
+                # A renamed or restarted receiver cannot inherit the old
                 # authorization. Retain the old ticket without starving later mail.
                 item["state"] = "held"
                 save(db, item)

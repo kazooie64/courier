@@ -13,7 +13,7 @@ from local_routes import claude_hint
 
 
 class Replaced(Halt):
-    """A verified main-session event has a different process from the preview."""
+    """A verified main-session event has a different process or title."""
 
 
 def _retry(read):
@@ -138,9 +138,12 @@ def verify(record, event=None):
                and event.get("session_id") == sid and cs.absolute_path(event.get("transcript_path")) == path
                and _project(event.get("cwd")).is_relative_to(origin), "Wrong Claude hook context")
         _, name, process = cs.relocated_project(path, origin)
-        ensure(name == record["title"], "Wrong Claude session title")
+        if isinstance(name, str) and name.strip() and name != record["title"]:
+            raise Replaced("Claude session renamed")
     if record["process"] and record["process"] != process:
         if event is not None:
             raise Replaced("Claude process changed")
         raise Halt("Claude process changed")
+    if event is not None:
+        ensure(name == record["title"], "Wrong Claude session title")
     _history(record, path)

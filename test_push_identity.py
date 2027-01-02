@@ -72,6 +72,32 @@ class Routing(unittest.TestCase):
         self.assertRaises(Halt, access.verify, pin)
         access.verify(access.recipient(self.name), self.event)
 
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
+    def test_renamed_receiver_does_not_starve_new_mail(self):
+        import active_inbox as inbox
+        from argparse import Namespace
+
+        def enqueue(name, message):
+            args = Namespace(provider="codex", title=name, project=self.project.as_posix(),
+                             current_claude=None, message=message, stdin=False)
+            draft = inbox.preview(args)
+            return inbox.access(Namespace(enqueue=draft["ticket"], binding=draft["binding"],
+                                          current_claude=None))
+
+        sender = dict(provider="codex", session=str(uuid4()), project=str(self.origin))
+        with patch.object(access, "sender", return_value=sender):
+            old = enqueue(self.name, "first")
+            self.live.write_text(json.dumps(dict(self.agent, startedAt=2201, name="Renamed")))
+            with self.path.open("a") as f:
+                print(json.dumps(dict(type="custom-title", sessionId=self.sid, customTitle="Renamed")), file=f)
+            new = enqueue("Renamed", "second")
+            offer = inbox.hook(self.event)["hookSpecificOutput"]["additionalContext"]
+            self.assertIn(new["ticket"], offer)
+            self.assertNotIn(old["ticket"], offer)
+            self.assertEqual(inbox.access(Namespace(enqueue=None, status=old["ticket"],
+                                                    current_claude=None))["state"], "held")
+            self.assertIsNone(inbox.hook(self.event))
+
     def test_changed_hook_or_history(self):
         pin = access.recipient(self.name)
         for change in (dict(session_id=str(uuid4())), dict(agent_id="other"),
@@ -114,3 +140,28 @@ class Routing(unittest.TestCase):
         self.assertEqual(json.loads(path.read_bytes()), old)
         path.write_text('{"disableAllHooks":true}')
         self.assertRaises(ValueError, push_hooks.configure, self.home, "enable")
+
+    def test_idle_wake_needs_separate_opt_in(self):
+        folder = self.home / ".claude"
+        scripts = folder / "skills/courier/scripts"
+        scripts.mkdir(parents=True)
+        for name in ("active_inbox.py", "push_identity.py", "idle_wake.py"):
+            (scripts / name).touch()
+        path = folder / "settings.json"
+        old = dict(permissions={"deny": ["example"]}, hooks={"Stop": [{"hooks": []}]})
+        path.write_bytes(json.dumps(old).encode())
+        push_hooks.configure(self.home, "enable")
+        regular = path.read_bytes()
+        self.assertRaises(ValueError, push_hooks.configure, self.home, "check-wake")
+        result = push_hooks.configure(self.home, "enable-wake")
+        self.assertEqual(Path(result["backup"]).read_bytes(), regular)
+        self.assertFalse(push_hooks.configure(self.home, "enable-wake")["changed"])
+        self.assertTrue(push_hooks.configure(self.home, "check-wake")["configured"])
+        wake = json.loads(path.read_bytes())["hooks"]["Stop"][-1]["hooks"][0]
+        self.assertTrue(wake["asyncRewake"])
+        self.assertEqual(wake["timeout"], 86400)
+        push_hooks.configure(self.home, "remove-wake")
+        self.assertEqual(path.read_bytes(), regular)
+        push_hooks.configure(self.home, "enable-wake")
+        push_hooks.configure(self.home, "remove")
+        self.assertEqual(json.loads(path.read_bytes()), old)
